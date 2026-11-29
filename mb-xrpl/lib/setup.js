@@ -39,8 +39,59 @@ class Setup {
         ConfigHelper.writeConfig(cfg, appenv.CONFIG_PATH);
     }
 
-    newConfig(address = "", secretPath = "", governorAddress = "", leaseAmount = 0, rippledServer = null, ipv6Subnet = null, ipv6NetInterface = null, network = "", affordableExtraFee = 0, emailAddress = null, fallbackRippledServers = null) {
-        const baseConfig = {
+    #deriveBaseDomain(hostDomain) {
+        if (!hostDomain || typeof hostDomain !== 'string')
+            return "";
+        const clean = hostDomain.trim().toLowerCase();
+        // Skip IP literals
+        if (!clean || /^[0-9.]+$/.test(clean) || clean.includes(':'))
+            return "";
+        const parts = clean.split('.').filter(Boolean);
+        return parts.length > 2 ? parts.slice(1).join('.') : clean;
+    }
+
+    #applyConfigDefaults(cfg, hostDomain = "", proxyOpts = {}) {
+        const defaultBlacklist = [];
+        const baseDomain = this.#deriveBaseDomain(hostDomain);
+        if (baseDomain)
+            defaultBlacklist.push(baseDomain);
+
+        const defaultTokenPath = cfg.xrpl?.secretPath || "/home/sashimbxrpl/.evernode-host/.host-account-secret.key";
+
+        cfg.proxy = {
+            tls_type: proxyOpts.tls_type ?? "",
+            wildcard: proxyOpts.wildcard ?? "false",
+            npm_url: proxyOpts.npm_url ?? "",
+            ip: proxyOpts.ip ?? "",
+            dns_resolver: proxyOpts.dns_resolver || "1.1.1.1",
+            npm_tokenPath: defaultTokenPath,
+            blacklist: defaultBlacklist,
+            ...(cfg.proxy || {})
+        };
+
+        cfg.evrpanel = {
+            reserveEmptyRepSlot: "true",
+            hostAccessWhitelist: [],
+            shareXahauNode: "false",
+            shareXRPLNode: "false",
+            shareCustomHost: "false",
+            customHostDomain: "",
+            ...(cfg.evrpanel || {})
+        };
+
+        cfg.host = {
+            emailAddress: cfg.host?.emailAddress || "",
+            blockRepPull: "false",
+            blockAllPull: "false",
+            imageBlockList: [],
+            ...(cfg.host || {})
+        };
+
+        return cfg;
+    }
+
+    newConfig(address = "", secretPath = "", governorAddress = "", leaseAmount = 0, rippledServer = null, ipv6Subnet = null, ipv6NetInterface = null, network = "", affordableExtraFee = 0, emailAddress = null, fallbackRippledServers = null, hostDomain = "", proxyOpts = {}) {
+        const baseConfig = this.#applyConfigDefaults({
             version: appenv.MB_VERSION,
             xrpl: {
                 network: network,
@@ -53,9 +104,9 @@ class Setup {
                 fallbackRippledServers: fallbackRippledServers ?? []
             },
             host: {
-                emailAddress: emailAddress
+                emailAddress: emailAddress || ""
             }
-        };
+        }, hostDomain, proxyOpts);
 
         this.#saveConfig(ipv6NetInterface ? { ...baseConfig, networking: { ipv6: { subnet: ipv6Subnet, interface: ipv6NetInterface } } } : baseConfig);
     }
@@ -539,13 +590,22 @@ class Setup {
     // Upgrades existing message board data to the new version.
     async upgrade() {
 
-        // Do a simple version change in the config.
+        // Do a simple version change in the config and backfill any missing default sections.
         const cfg = this.#getConfig();
         cfg.version = appenv.MB_VERSION;
 
         // Fill missing fields.
         if (!cfg.xrpl.rippledServer)
-            cfg.xrpl.rippledServer = appenv.DEFAULT_RIPPLED_SERVER
+            cfg.xrpl.rippledServer = appenv.DEFAULT_RIPPLED_SERVER;
+
+        let hostDomain = "";
+        try {
+            const sashiCfg = ConfigHelper.readSashiConfig(appenv.SASHI_CONFIG_PATH);
+            hostDomain = sashiCfg?.hp?.host_address || "";
+        } catch {
+            // sa.cfg may not exist yet in standalone dev runs.
+        }
+        this.#applyConfigDefaults(cfg, hostDomain);
 
         this.#saveConfig(cfg);
 

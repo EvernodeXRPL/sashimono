@@ -1,5 +1,5 @@
 const { Buffer } = require('buffer');
-const { exec } = require("child_process");
+const { exec, execFile } = require("child_process");
 
 class SashiCLI {
 
@@ -50,13 +50,12 @@ class SashiCLI {
     execSashiCli(msg) {
         this.#waiting = true;
         return new Promise((resolve, reject) => {
-            let command = (Object.keys(this.env).length > 0 ? `${Object.entries(this.env).map(e => `${e[0]}=${e[1]}`)} ` : '') + `${this.cliPath} json -m '${JSON.stringify(msg)}'`;
-
+            const env = { ...process.env, ...this.env };
             if (msg.type === "create") {
-                command = `DEV_MODE=1 ${command}`;
+                env.DEV_MODE = "1";
             }
 
-            exec(command, { stdio: 'pipe' }, (err, stdout, stderr) => {
+            execFile(this.cliPath, ['json', '-m', JSON.stringify(msg)], { env, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
                 this.#waiting = false;
 
                 if (err || stderr) {

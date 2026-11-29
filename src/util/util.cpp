@@ -3,7 +3,21 @@
 
 namespace util
 {
-    constexpr const char *RUN_SH = "chmod +x %s && sudo bash %s %s"; // Enable execute permission before running in case bash script does not have the permission.
+    static std::string shell_quote(std::string_view s)
+    {
+        std::string quoted;
+        quoted.reserve(s.size() + 2);
+        quoted.push_back('\'');
+        for (const char c : s)
+        {
+            if (c == '\'')
+                quoted.append("'\\''");
+            else
+                quoted.push_back(c);
+        }
+        quoted.push_back('\'');
+        return quoted;
+    }
 
     const std::string to_hex(const std::string_view bin)
     {
@@ -130,7 +144,7 @@ namespace util
         if (!::realpath(path.data(), buffer.data()))
             return {};
 
-        buffer[PATH_MAX] = '\0';
+        buffer[PATH_MAX - 1] = '\0';
         return buffer.data();
     }
 
@@ -421,23 +435,19 @@ namespace util
      */
     int execute_bash_file(std::string_view file_name, std::vector<std::string> &output_params, const std::vector<std::string_view> &input_params)
     {
-        std::string params = "";
+        const std::string quoted_file = shell_quote(file_name);
+        std::string command = "chmod +x " + quoted_file + " && sudo bash " + quoted_file;
         for (auto itr = input_params.begin(); itr != input_params.end(); itr++)
         {
             // Empty params are appended as '-' to preserve param order.
-            params.append(itr->empty() ? "-" : *itr);
-
-            if (std::next(itr) != input_params.end())
-                params.append(" ");
+            command.push_back(' ');
+            command.append(shell_quote(itr->empty() ? std::string_view("-") : *itr));
         }
-        const int len = 23 + (file_name.length() * 2) + params.length();
-        char command[len];
-        sprintf(command, RUN_SH, file_name.data(), file_name.data(), params.empty() ? "\0" : params.data());
 
-        FILE *fpipe = popen(command, "r");
+        FILE *fpipe = popen(command.c_str(), "r");
         if (fpipe == NULL)
         {
-            LOG_ERROR << "Error on popen for command " << std::string(command);
+            LOG_ERROR << "Error on popen for command " << command;
             return -1;
         }
 

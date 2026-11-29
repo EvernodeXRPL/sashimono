@@ -46,7 +46,14 @@ async function main() {
                 const network = (process.argv[13] === '-') ? appenv.NETWORK : process.argv[13];
                 const fallbackRippledServers = (process.argv[14] === '-') ? null : process.argv[14].split(',');
                 const setup = new Setup();
-                setup.newConfig(accountAddress, accountSecretPath, governorAddress, parseFloat(leaseAmount), rippledServer, ipv6Subnet, ipv6NetInterface, network, parseInt(affordableExtraFee), emailAddress, fallbackRippledServers);
+                const proxyOpts = {
+                    tls_type: process.env.PROXY_TLS_TYPE || "",
+                    wildcard: process.env.PROXY_WILDCARD || "false",
+                    npm_url: process.env.PROXY_NPM_URL || "",
+                    ip: process.env.PROXY_IP || "",
+                    dns_resolver: process.env.PROXY_DNS_RESOLVER || "1.1.1.1"
+                };
+                setup.newConfig(accountAddress, accountSecretPath, governorAddress, parseFloat(leaseAmount), rippledServer, ipv6Subnet, ipv6NetInterface, network, parseInt(affordableExtraFee), emailAddress, fallbackRippledServers, domain, proxyOpts);
 
                 if (appenv.IS_DEV_MODE) {
                     await setup.prepareHostAccount(domain);

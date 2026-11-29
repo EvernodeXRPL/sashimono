@@ -7,7 +7,7 @@ namespace cli
     constexpr const char *SAGENT_BIN_NAME = "sagent";     // Name of the sashimono agent bin.
     constexpr const char *DATA_DIR = "/etc/sashimono";    // Sashimono data directory.
     constexpr const char *BIN_DIR = "/usr/bin/sashimono"; // Sashimono bin directory.
-    constexpr const int BUFFER_SIZE = 4096;               // Max read buffer size.
+    constexpr const int BUFFER_SIZE = 8192;               // Max read buffer size.
     constexpr const char *MSG_LIST = "{\"type\": \"list\"}";
     constexpr const char *MSG_BASIC = "{\"type\":\"%s\",\"container_name\":\"%s\"}";
     constexpr const char *MSG_CREATE = "{\"type\":\"create\",\"container_name\":\"%s\",\"owner_pubkey\":\"%s\",\"contract_id\":\"%s\",\"image\":\"%s\",\"outbound_ipv6\":\"%s\",\"outbound_net_interface\":\"%s\",\"config\":{}}";

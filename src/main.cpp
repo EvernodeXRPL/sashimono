@@ -63,6 +63,12 @@ int check_config_changes()
         updated = true;
     }
 
+    if (!conf::cfg.timeouts_section_complete)
+    {
+        conf::cfg.timeouts_section_complete = true;
+        updated = true;
+    }
+
     if (updated && conf::write_config(conf::cfg) != 0)
         return -1;
 

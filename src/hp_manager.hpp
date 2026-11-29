@@ -35,9 +35,10 @@ namespace hp
         }
     };
 
-    // Container side ports and command of an instance, written by user-install.sh from the tenant's image tag settings.
+    // Complete container/service settings of an instance, written by user-install.sh into root-owned container.cfg.
     struct container_settings
     {
+        std::string mode = "container"; // "container" or "swarm"
         uint16_t peer_port = 0;
         uint16_t user_port = 0;
         uint16_t gp_tcp_port_1 = 0;
@@ -45,6 +46,15 @@ namespace hp
         uint16_t gp_udp_port_1 = 0;
         uint16_t gp_udp_port_2 = 0;
         bool run_contract = true;
+        bool read_only = false;
+        std::string image;
+        std::string entrypoint;
+        std::vector<std::string> command;
+        std::vector<std::string> cap_add;
+        std::vector<std::string> extra_hosts;
+        std::vector<std::string> devices;
+        std::vector<std::string> secrets;
+        std::vector<std::string> volumes;
     };
 
     struct instance_info
@@ -89,7 +99,7 @@ namespace hp
 
     int initiate_instance(std::string &error_msg, std::string_view container_name, const msg::initiate_msg &config_msg);
 
-    int create_container(std::string_view username, std::string_view image_name, std::string_view container_name, std::string_view contract_dir, const ports &assigned_ports, instance_info &info);
+    int create_container(std::string_view username, std::string_view docker_image, std::string_view full_image_name, std::string_view container_name, std::string_view contract_dir, const ports &assigned_ports, instance_info &info);
 
     int read_container_settings(std::string_view username, container_settings &settings);
 
@@ -116,9 +126,9 @@ namespace hp
 
     int write_json_values(jsoncons::ojson &d, const msg::config_struct &config);
 
-    int install_user(int &user_id, std::string &username, const size_t max_cpu_us, const size_t max_mem_kbytes, const size_t max_swap_kbytes,
+    int install_user(std::string &install_error, int &user_id, std::string &username, const size_t max_cpu_us, const size_t max_mem_kbytes, const size_t max_swap_kbytes,
                      const size_t storage_kbytes, std::string_view container_name, const ports instance_ports, std::string_view docker_image,
-                     std::string_view outbound_ipv6, std::string_view outbound_net_interface);
+                     std::string_view outbound_ipv6, std::string_view outbound_net_interface, std::string_view owner_pubkey);
 
     int uninstall_user(std::string_view username, const ports assigned_ports, std::string_view instance_name);
 

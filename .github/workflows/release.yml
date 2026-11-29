@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "ES*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag name to publish a GitHub prerelease (leave blank to only upload build artifacts)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TARGET_REPO: ${{ vars.RESOURCES_REPO || github.repository }}
+  RELEASE_BRANCH: ${{ vars.RELEASE_BRANCH }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    # Build inside Ubuntu 20.04 so glibc symbols stay compatible with both Ubuntu 20.04 and 24.04 hosts.
+    container: ubuntu:20.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install git
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Trust workspace
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Verify tag is on the release branch (if RELEASE_BRANCH is configured)
+        if: github.ref_type == 'tag' && env.RELEASE_BRANCH != ''
+        run: git merge-base --is-ancestor "$GITHUB_SHA" "origin/$RELEASE_BRANCH"
+
+      - name: Install build dependencies
+        run: bash .github/scripts/install-build-deps.sh
+
+      - name: Build Sashimono & installer package
+        run: |
+          cmake .
+          make -j"$(nproc)"
+          make installer
+
+      - name: Prepare release assets
+        run: |
+          owner="${TARGET_REPO%%/*}"
+          name="${TARGET_REPO#*/}"
+          mkdir -p dist
+          cp build/installer.tar.gz build/setup-jshelper.tar.gz dist/
+          sed -E \
+            -e "s|^([[:space:]]*repo_owner=).*|\1\"${owner}\"|" \
+            -e "s|^([[:space:]]*repo_name=).*|\1\"${name}\"|" \
+            installer/setup.sh >dist/setup.sh
+          grep -Eq "^[[:space:]]*repo_owner=\"${owner}\"$" dist/setup.sh
+          grep -Eq "^[[:space:]]*repo_name=\"${name}\"$" dist/setup.sh
+          (cd dist && sha256sum installer.tar.gz setup-jshelper.tar.gz setup.sh >SHA256SUMS)
+          ls -lh dist/
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag' || inputs.release_tag != ''
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Create prerelease
+        env:
+          GH_TOKEN: ${{ secrets.RESOURCES_TOKEN || secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+          SOURCE_COMMIT: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$TARGET_REPO" \
+            --title "$TAG" \
+            --notes "Built from $SOURCE_COMMIT" \
+            --prerelease

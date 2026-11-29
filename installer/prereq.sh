@@ -27,7 +27,8 @@ stage "Installing dependencies"
 # Added --allow-releaseinfo-change
 # To fix - Repository 'https://apprepo.vultr.com/ubuntu universal InRelease' changed its 'Codename' value from 'buster' to 'universal'
 apt-get update --allow-releaseinfo-change
-apt-get install -y uidmap fuse3 cgroup-tools quota curl openssl
+apt-get install -y uidmap fuse3 cgroup-tools quota curl openssl jq python3 python3-nacl python3-cryptography nftables unzip dnsutils file
+apt-get install -y xxd || true
 
 # uidmap        # Required for rootless docker.
 # slirp4netns   # Required for high performance rootless networking.
@@ -80,6 +81,17 @@ fi
 if ! command -v snap &>/dev/null; then
     stage "Installing snapd"
     apt-get install -y snapd
+fi
+
+# Install dbus-user-session and systemd-container (required for rootless systemd user sessions on Ubuntu 24.04)
+if ! dpkg -s dbus-user-session &>/dev/null; then
+    stage "Installing dbus-user-session"
+    apt-get install -y dbus-user-session
+fi
+
+if ! dpkg -s systemd-container &>/dev/null; then
+    stage "Installing systemd-container"
+    apt-get install -y systemd-container
 fi
 
 # -------------------------------
@@ -236,79 +248,83 @@ fi
 # -------------------------------
 stage "Configuring grub"
 
-# Enable cgroup memory and swapaccount if not already configured
-# We create a temp of the grub file and replace with original file only if success.
-tmp=$(mktemp -d)
-tmpgrub=$tmp.tmp
-cp /etc/default/grub "$tmpgrub"
+if [ "$(stat -fc %T /sys/fs/cgroup/)" == "cgroup2fs" ]; then
+    echo "cgroup v2 detected. Skipping cgroup v1 grub configuration."
+else
+    # Enable cgroup memory and swapaccount if not already configured
+    # We create a temp of the grub file and replace with original file only if success.
+    tmp=$(mktemp -d)
+    tmpgrub=$tmp.tmp
+    cp /etc/default/grub "$tmpgrub"
 
-updated=0
-# Check GRUB_CMDLINE_LINUX exists, create new if not exists.
-# If exists check for cgroup_enable=memory and swapaccount=1 and configure them if not already configured.
-sed -n -r -e "/^GRUB_CMDLINE_LINUX=/{q100}" "$tmpgrub"
-res=$?
-if [ $res -eq 100 ]; then
-    # Check cgroup_enable=memory exists, create new if not exists otherwise skip.
-    sed -n -r -e "/^GRUB_CMDLINE_LINUX=/{ /cgroup_enable=memory/{q100}; }" "$tmpgrub"
+    updated=0
+    # Check GRUB_CMDLINE_LINUX exists, create new if not exists.
+    # If exists check for cgroup_enable=memory and swapaccount=1 and configure them if not already configured.
+    sed -n -r -e "/^GRUB_CMDLINE_LINUX=/{q100}" "$tmpgrub"
     res=$?
-    if [ $res -eq 0 ]; then
-        sed -i -r -e "/^GRUB_CMDLINE_LINUX=/{ s/\"\s*\$/ cgroup_enable=memory\"/ }" "$tmpgrub"
+    if [ $res -eq 100 ]; then
+        # Check cgroup_enable=memory exists, create new if not exists otherwise skip.
+        sed -n -r -e "/^GRUB_CMDLINE_LINUX=/{ /cgroup_enable=memory/{q100}; }" "$tmpgrub"
+        res=$?
+        if [ $res -eq 0 ]; then
+            sed -i -r -e "/^GRUB_CMDLINE_LINUX=/{ s/\"\s*\$/ cgroup_enable=memory\"/ }" "$tmpgrub"
+            res=$?
+            updated=1
+        fi
+
+        # If there's no error.
+        if [ $res -eq 0 ] || [ $res -eq 100 ]; then
+            # Check swapaccount=1 exists, create new if not exists otherwise skip.
+            sed -n -r -e "/^GRUB_CMDLINE_LINUX=/{ /swapaccount=1/{q100}; }" "$tmpgrub"
+            res=$?
+            if [ $res -eq 0 ]; then
+                # Check whether there's swapaccount value other than 1, If so replace value with 1.
+                # Otherwise add swapaccount=1 after cgroup_enable=memory.
+                sed -n -r -e "/^GRUB_CMDLINE_LINUX=/{ /swapaccount=/{q100}; }" "$tmpgrub"
+                res=$?
+                if [ $res -eq 100 ]; then
+                    sed -i -r -e "/^GRUB_CMDLINE_LINUX=/{ s/swapaccount=[0-9]*/swapaccount=1/ }" "$tmpgrub"
+                    res=$?
+                    updated=1
+                elif [ $res -eq 0 ]; then
+                    sed -i -r -e "/^GRUB_CMDLINE_LINUX=/{ s/cgroup_enable=memory/cgroup_enable=memory swapaccount=1/ }" "$tmpgrub"
+                    res=$?
+                    updated=1
+                fi
+            fi
+        fi
+    elif [ $res -eq 0 ]; then
+        echo "GRUB_CMDLINE_LINUX=\"cgroup_enable=memory swapaccount=1\"" >>"$tmpgrub"
         res=$?
         updated=1
     fi
 
-    # If there's no error.
-    if [ $res -eq 0 ] || [ $res -eq 100 ]; then
-        # Check swapaccount=1 exists, create new if not exists otherwise skip.
-        sed -n -r -e "/^GRUB_CMDLINE_LINUX=/{ /swapaccount=1/{q100}; }" "$tmpgrub"
-        res=$?
-        if [ $res -eq 0 ]; then
-            # Check whether there's swapaccount value other than 1, If so replace value with 1.
-            # Otherwise add swapaccount=1 after cgroup_enable=memory.
-            sed -n -r -e "/^GRUB_CMDLINE_LINUX=/{ /swapaccount=/{q100}; }" "$tmpgrub"
-            res=$?
-            if [ $res -eq 100 ]; then
-                sed -i -r -e "/^GRUB_CMDLINE_LINUX=/{ s/swapaccount=[0-9]*/swapaccount=1/ }" "$tmpgrub"
-                res=$?
-                updated=1
-            elif [ $res -eq 0 ]; then
-                sed -i -r -e "/^GRUB_CMDLINE_LINUX=/{ s/cgroup_enable=memory/cgroup_enable=memory swapaccount=1/ }" "$tmpgrub"
-                res=$?
-                updated=1
-            fi
+    # If the res is not success(0) or alredy exist(100).
+    [ ! $res -eq 0 ] && [ ! $res -eq 100 ] && echo "Grub GRUB_CMDLINE_LINUX update failed." && exit 1
+
+    # If updated we do update-grub and reboot.
+    if [ $updated -eq 1 ]; then
+        # Create a backup of original grub, So we can replace the backup with original if update-grub failed.
+        grub_backup=/etc/default/grub.sashi.bk
+        cp /etc/default/grub $grub_backup
+        mv "$tmpgrub" /etc/default/grub
+        rm -r "$tmp"
+        if ! update-grub >/dev/null 2>&1; then
+            mv $grub_backup /etc/default/grub
+            echo "Grub update failed."
+            exit 1
         fi
+
+        # Indicate pending reboot in the standard reboot required file.
+        touch /run/reboot-required
+        rebootpkgs=/run/reboot-required.pkgs
+        (! [ -f $rebootpkgs ] || [ -z "$(grep sashimono $rebootpkgs)" ]) && echo "sashimono" >>$rebootpkgs
+
+        echo "Updated grub. System needs to be rebooted to apply grub changes."
+    else
+        rm -r "$tmp"
+        echo "Grub already configured."
     fi
-elif [ $res -eq 0 ]; then
-    echo "GRUB_CMDLINE_LINUX=\"cgroup_enable=memory swapaccount=1\"" >>"$tmpgrub"
-    res=$?
-    updated=1
-fi
-
-# If the res is not success(0) or alredy exist(100).
-[ ! $res -eq 0 ] && [ ! $res -eq 100 ] && echo "Grub GRUB_CMDLINE_LINUX update failed." && exit 1
-
-# If updated we do update-grub and reboot.
-if [ $updated -eq 1 ]; then
-    # Create a backup of original grub, So we can replace the backup with original if update-grub failed.
-    grub_backup=/etc/default/grub.sashi.bk
-    cp /etc/default/grub $grub_backup
-    mv "$tmpgrub" /etc/default/grub
-    rm -r "$tmp"
-    if ! update-grub >/dev/null 2>&1; then
-        mv $grub_backup /etc/default/grub
-        echo "Grub update failed."
-        exit 1
-    fi
-
-    # Indicate pending reboot in the standard reboot required file.
-    touch /run/reboot-required
-    rebootpkgs=/run/reboot-required.pkgs
-    (! [ -f $rebootpkgs ] || [ -z "$(grep sashimono $rebootpkgs)" ]) && echo "sashimono" >>$rebootpkgs
-
-    echo "Updated grub. System needs to be rebooted to apply grub changes."
-else
-    rm -r "$tmp"
-    echo "Grub already configured."
 fi
 
 exit 0

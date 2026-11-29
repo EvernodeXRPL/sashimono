@@ -194,9 +194,19 @@ function cgrulesengd_servicename() {
 }
 
 function set_cpu_info() {
-    [ -z $cpu_model_name ] && cpu_model_name=$(lscpu | grep -i "^Model name:" | sed 's/Model name://g; s/[#$%*@;]//g' | xargs | tr ' ' '_')
-    [ -z $cpu_count ] && cpu_count=$(lscpu | grep -i "^CPU(s):" | sed 's/CPU(s)://g' | xargs)
-    [ -z $cpu_mhz ] && cpu_mhz=$(lscpu | grep -i "^CPU MHz:" | sed 's/CPU MHz://g' | sed 's/\.[0-9]*//g' | xargs)
+    if [ -z "$cpu_model_name" ]; then
+        cpu_model_name=$(grep -m 1 "model name" /proc/cpuinfo | sed -n 's/model name\s*: //p' | sed 's/[#$%*@;]//g' | xargs | tr ' ' '_')
+        [ -z "$cpu_model_name" ] && cpu_model_name=$(lscpu | grep -i "^Model name:" | sed 's/Model name://g; s/[#$%*@;]//g' | xargs | tr ' ' '_')
+    fi
+    if [ -z "$cpu_count" ]; then
+        cpu_count=$(grep -c ^processor /proc/cpuinfo)
+        [ -z "$cpu_count" ] && cpu_count=$(lscpu | grep -i "^CPU(s):" | sed 's/CPU(s)://g' | xargs)
+    fi
+    if [ -z "$cpu_mhz" ]; then
+        cpu_mhz=$(grep -m 1 "cpu MHz" /proc/cpuinfo | sed -n 's/cpu MHz\s*: //p' | sed 's/\.[0-9]*//g' | xargs)
+        [ -z "$cpu_mhz" ] && cpu_mhz=$(lscpu | grep -iE "^CPU( max)? MHz:" | head -1 | sed 's/CPU.*MHz://g; s/\.[0-9]*//g' | xargs)
+    fi
+    [ -n "$cpu_model_name" ] && [ -n "$cpu_count" ] && [ -n "$cpu_mhz" ]
 }
 
 function setup_certbot_renewal() {
@@ -487,7 +497,8 @@ if [[ "$UPGRADE" == "1" ]]; then
     systemctl stop $SASHIMONO_SERVICE
     systemctl stop $CGCREATE_SERVICE
     systemctl stop $FIREWALL_SERVICE
-    sudo -u "$MB_XRPL_USER" XDG_RUNTIME_DIR="$mb_user_runtime_dir" systemctl --user stop $MB_XRPL_SERVICE
+    mb_uid=$(id -u "$MB_XRPL_USER" 2>/dev/null || true)
+    [ -n "$mb_uid" ] && sudo -u "$MB_XRPL_USER" XDG_RUNTIME_DIR="/run/user/$mb_uid" systemctl --user stop $MB_XRPL_SERVICE
 fi
 
 # Create bin and data directories if not exist.
@@ -600,7 +611,10 @@ if [[ "$UPGRADE" == "0" ]] && [ ! -f "$MB_XRPL_CONFIG" ]; then
     stage "Configuring host Xahau account"
     echo "Using registry: $EVERNODE_REGISTRY_ADDRESS"
 
-    ! sudo -u $MB_XRPL_USER MB_DATA_DIR=$MB_XRPL_DATA node $MB_XRPL_BIN new $xrpl_account_address $xrpl_account_secret_path $EVERNODE_GOVERNOR_ADDRESS $inetaddr $lease_amount $rippled_server $email_address $extra_txn_fee $ipv6_subnet $ipv6_net_interface $NETWORK $fallback_rippled_servers && echo "CONFIG_SAVING_FAILURE" && abort
+    ! sudo -u $MB_XRPL_USER MB_DATA_DIR=$MB_XRPL_DATA \
+        PROXY_TLS_TYPE="${PROXY_TLS_TYPE:-}" PROXY_WILDCARD="${PROXY_WILDCARD:-false}" \
+        PROXY_NPM_URL="${PROXY_NPM_URL:-}" PROXY_IP="${PROXY_IP:-}" PROXY_DNS_RESOLVER="${PROXY_DNS_RESOLVER:-1.1.1.1}" \
+        node $MB_XRPL_BIN new $xrpl_account_address $xrpl_account_secret_path $EVERNODE_GOVERNOR_ADDRESS $inetaddr $lease_amount $rippled_server $email_address $extra_txn_fee $ipv6_subnet $ipv6_net_interface $NETWORK $fallback_rippled_servers && echo "CONFIG_SAVING_FAILURE" && abort
 fi
 
 stage "Configuring Sashimono services"

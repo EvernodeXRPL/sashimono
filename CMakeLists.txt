@@ -17,6 +17,8 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Werror")
 add_executable(bootstrap_contract
     evernode-bootstrap-contract/src/bootstrap_contract.cpp
 )
+# Third-party submodule hotpocket_contract.h triggers -Wformat-overflow on GCC 13+ (Ubuntu 24.04).
+target_compile_options(bootstrap_contract PRIVATE -Wno-error=format-overflow)
 
 #-------Sashi CLI-------
 
@@ -62,6 +64,8 @@ add_dependencies(sagent
     sashi
 )
 
+option(SKIP_DELEGATE_HOOK_BUILD "Skip building reputationd/delegate-hook wasm (for native local builds without wasmcc)" OFF)
+
 add_custom_command(TARGET sagent POST_BUILD
     COMMAND bash -c "cp -r ./dependencies/{hpfs,user-install.sh,user-firewall.sh,dns_evernode.sh,user-uninstall.sh} ./build/"
     COMMAND tar xf ./dependencies/contract_template.tar -C ./build/ --no-same-owner
@@ -70,9 +74,16 @@ add_custom_command(TARGET sagent POST_BUILD
     COMMAND mv ./build/bootstrap_contract ./build/contract_template/contract_fs/seed/state/
     COMMAND ./installer/docker-install.sh ./build/dockerbin
     COMMAND npm --prefix ./mb-xrpl ci && npm run --prefix ./mb-xrpl build
-    COMMAND npm --prefix ./reputationd ci && npm run --prefix ./reputationd build
-    COMMAND npm --prefix ./reputationd/delegate-hook ci && npm run --prefix ./reputationd/delegate-hook build
+    COMMAND ${CMAKE_COMMAND} -E env "PATH=${CMAKE_CURRENT_SOURCE_DIR}/mb-xrpl/node_modules/.bin:$ENV{PATH}" npm --prefix ./reputationd ci
+    COMMAND ${CMAKE_COMMAND} -E env "PATH=${CMAKE_CURRENT_SOURCE_DIR}/mb-xrpl/node_modules/.bin:$ENV{PATH}" npm run --prefix ./reputationd build
 )
+
+if(NOT SKIP_DELEGATE_HOOK_BUILD)
+    add_custom_command(TARGET sagent POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E env "PATH=${CMAKE_CURRENT_SOURCE_DIR}/mb-xrpl/node_modules/.bin:$ENV{PATH}" npm --prefix ./reputationd/delegate-hook ci
+        COMMAND ${CMAKE_COMMAND} -E env "PATH=${CMAKE_CURRENT_SOURCE_DIR}/mb-xrpl/node_modules/.bin:$ENV{PATH}" npm run --prefix ./reputationd/delegate-hook build
+    )
+endif()
 
 target_precompile_headers(sagent PUBLIC src/pchheader.hpp)
 

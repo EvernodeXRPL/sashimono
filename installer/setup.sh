@@ -24,10 +24,11 @@
     min_swap_mb=0
     evernode_alias=/usr/bin/evernode
     log_dir=/tmp/evernode
-    reputationd_script_dir=$(dirname "$(realpath "$0")")
+    setup_self_path=$(realpath "$0")
+    reputationd_script_dir=$(dirname "$setup_self_path")
     root_user="root"
 
-    repo_owner="sankhaBA"
+    repo_owner="EvernodeXRPL"
     repo_name="evernode-resources"
     desired_branch="main"
 
@@ -35,12 +36,23 @@
     is_fresh_reputation_acc=false
     reputation_account_mode=0
 
-    latest_version_endpoint="https://api.github.com/repos/$repo_owner/$repo_name/releases/latest"
-    latest_version_data=$(curl -s "$latest_version_endpoint")
-    latest_version=$(echo "$latest_version_data" | jq -r '.tag_name')
-    if [ -z "$latest_version" ] || [ "$latest_version" = "null" ]; then
-        echo "Failed to retrieve latest version data."
-        exit 1
+    # Optional local package override (e.g. LOCAL_INSTALLER_DIR=/path/to/build ./setup.sh update)
+    # for testing locally built installer.tar.gz + setup-jshelper.tar.gz before publishing a release.
+    if [ -n "${LOCAL_INSTALLER_DIR:-}" ]; then
+        LOCAL_INSTALLER_DIR=$(realpath "$LOCAL_INSTALLER_DIR")
+        if [ ! -f "$LOCAL_INSTALLER_DIR/installer.tar.gz" ]; then
+            echo "LOCAL_INSTALLER_DIR is set but $LOCAL_INSTALLER_DIR/installer.tar.gz does not exist."
+            exit 1
+        fi
+        latest_version="local"
+    else
+        latest_version_endpoint="https://api.github.com/repos/$repo_owner/$repo_name/releases/latest"
+        latest_version_data=$(curl -s "$latest_version_endpoint")
+        latest_version=$(echo "$latest_version_data" | jq -r '.tag_name')
+        if [ -z "$latest_version" ] || [ "$latest_version" = "null" ]; then
+            echo "Failed to retrieve latest version data."
+            exit 1
+        fi
     fi
 
     # Prepare resources URLs
@@ -73,6 +85,12 @@
     tls_cabundle_file="self"
     description="-"
     fallback_rippled_servers="-"
+    behind_proxy=false
+    proxy_tls_type=""
+    proxy_wildcard="false"
+    proxy_npm_url=""
+    proxy_ip=""
+    proxy_dns_resolver="1.1.1.1"
 
     # export vars used by Sashimono installer.
     export USER_BIN=/usr/bin
@@ -322,7 +340,7 @@
         local osversion=$(grep -ioP '^VERSION_ID=\K.+' /etc/os-release)
 
         local errors=""
-        ([ "$os" != "ubuntu" ] || [ "$osversion" != '"20.04"' ]) && errors=" OS: $os $osversion (required: Ubuntu 20.04)\n"
+        ([ "$os" != "ubuntu" ] || ([ "$osversion" != '"20.04"' ] && [ "$osversion" != '"24.04"' ])) && errors=" OS: $os $osversion (required: Ubuntu 20.04 or 24.04)\n"
         [ $ramKB -lt 2000000 ] && errors="$errors RAM: $(GB $ramKB) (required: 2 GB RAM)\n"
         [ $swapKB -lt 2000000 ] && errors="$errors Swap: $(GB $swapKB) (required: 2 GB Swap)\n"
         [ $diskKB -lt 4000000 ] && errors="$errors Disk space (/home): $(GB $diskKB) (required: 4 GB)\n"
@@ -331,7 +349,7 @@
             echo "System check complete. Your system is capable of becoming an $evernode host."
         else
             echomult "Your system does not meet following $evernode system requirements:\n $errors"
-            echomult "$evernode host registration requires Ubuntu 20.04 with minimum 2 GB RAM,
+            echomult "$evernode host registration requires Ubuntu 20.04 or 24.04 with minimum 2 GB RAM,
             2 GB Swap and 4 GB free disk space for /home. Aborting setup."
             exit 1
         fi
@@ -371,7 +389,12 @@
 
         if [ ! -f "$jshelper_bin" ]; then
             pushd $jshelper_dir >/dev/null 2>&1
-            sudo -u $noroot_user curl -L $jshelper_url --output jshelper.tar.gz
+            if [ -n "${LOCAL_INSTALLER_DIR:-}" ] && [ -f "$LOCAL_INSTALLER_DIR/setup-jshelper.tar.gz" ]; then
+                cp "$LOCAL_INSTALLER_DIR/setup-jshelper.tar.gz" jshelper.tar.gz
+                chown "$noroot_user" jshelper.tar.gz 2>/dev/null || true
+            else
+                sudo -u $noroot_user curl -L $jshelper_url --output jshelper.tar.gz
+            fi
             sudo -u $noroot_user tar zxf jshelper.tar.gz --strip-components=1
             rm jshelper.tar.gz
             popd >/dev/null 2>&1
@@ -549,6 +572,36 @@
     function set_inet_addr() {
         # Skip system requirement check in non-production environments if $NO_DOMAIN=1.
         if [ "$NETWORK" == "mainnet" ] || [[ "$NETWORK" != "mainnet" && "$NO_DOMAIN" == "" ]]; then
+            if confirm "\nAre you behind a reverse proxy of any kind (e.g. NPMplus, Nginx, HAProxy)?" "n"; then
+                behind_proxy=true
+                while [ -z "$inetaddr" ]; do
+                    read -ep "Please specify the domain name that this host is reachable at: " inetaddr </dev/tty
+                    validate_inet_addr && break
+                    echo "Invalid domain name."
+                done
+                if confirm "\nAre you using NPMplus to manage custom domains & SSL for contract instances?" "n"; then
+                    proxy_tls_type="NPMplus"
+                    read -ep "Specify your NPMplus API URL (e.g. https://192.168.1.2:81, leave blank to configure later): " proxy_npm_url </dev/tty
+                    read -ep "Specify your reverse proxy local IP (leave blank to configure later): " proxy_ip </dev/tty
+                    confirm "Does your NPMplus proxy have a wildcard TLS certificate for your host domain?" "n" && proxy_wildcard="true" || proxy_wildcard="false"
+                    local input_dns=""
+                    read -ep "Specify DNS resolver for domain TXT checks [1.1.1.1]: " input_dns </dev/tty
+                    [ -n "$input_dns" ] && proxy_dns_resolver="$input_dns"
+                fi
+                if confirm "\nDo you want to provide custom TLS certificate files for HotPocket contract websockets? (Choose 'n' for self-signed)" "n"; then
+                    tls_key_file=""
+                    tls_cert_file=""
+                    tls_cabundle_file=""
+                    resolve_filepath tls_key_file r "Please specify location of the private key (usually ends with .key):"
+                    resolve_filepath tls_cert_file r "Please specify location of the certificate (usually ends with .crt):"
+                    resolve_filepath tls_cabundle_file r "Please specify location of ca bundle (usually ends with .ca-bundle):"
+                else
+                    tls_key_file="self"
+                    tls_cert_file="self"
+                    tls_cabundle_file="self"
+                fi
+                return 0
+            fi
             while [ -z "$inetaddr" ]; do
                 read -ep "Please specify the domain name that this host is reachable at: " inetaddr </dev/tty
                 validate_inet_addr && validate_inet_addr_domain && break
@@ -1357,6 +1410,10 @@
     }
 
     function online_version_timestamp() {
+        if [ -n "${LOCAL_INSTALLER_DIR:-}" ]; then
+            echo "local-$(stat -c %Y "$LOCAL_INSTALLER_DIR/installer.tar.gz")"
+            return
+        fi
         latest_version_data=$(curl -s "$latest_version_endpoint")
         latest_version_timestamp=$(echo "$latest_version_data" | jq -r '.published_at')
         echo "$latest_version_timestamp"
@@ -1443,7 +1500,11 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
 
         local tmp=$(mktemp -d)
         cd $tmp
-        curl --silent -L $installer_url --output installer.tgz
+        if [ -n "${LOCAL_INSTALLER_DIR:-}" ]; then
+            cp "$LOCAL_INSTALLER_DIR/installer.tar.gz" installer.tgz
+        else
+            curl --silent -L $installer_url --output installer.tgz
+        fi
         tar zxf $tmp/installer.tgz --strip-components=1
         rm installer.tgz
 
@@ -1496,7 +1557,10 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
 
         # Filter logs with STAGE prefix and ommit the prefix when echoing.
         # If STAGE log contains -p arg, move the cursor to previous log line and overwrite the log.
-        ! UPGRADE=$upgrade EVERNODE_REGISTRY_ADDRESS=$registry_address ./sashimono-install.sh $inetaddr $init_peer_port $init_user_port $init_gp_tcp_port $init_gp_udp_port $countrycode $alloc_instcount \
+        ! UPGRADE=$upgrade EVERNODE_REGISTRY_ADDRESS=$registry_address \
+            PROXY_TLS_TYPE="$proxy_tls_type" PROXY_WILDCARD="$proxy_wildcard" PROXY_NPM_URL="$proxy_npm_url" \
+            PROXY_IP="$proxy_ip" PROXY_DNS_RESOLVER="$proxy_dns_resolver" \
+            ./sashimono-install.sh $inetaddr $init_peer_port $init_user_port $init_gp_tcp_port $init_gp_udp_port $countrycode $alloc_instcount \
             $alloc_cpu $alloc_ramKB $alloc_swapKB $alloc_diskKB $lease_amount $rippled_server $xrpl_address $key_file_path $email_address \
             $tls_key_file $tls_cert_file $tls_cabundle_file $description $ipv6_subnet $ipv6_net_interface $extra_txn_fee $fallback_rippled_servers 2>&1 |
             tee -a >(stdbuf --output=L grep -v "\[INFO\]" | awk '{ cmd="date -u +\"%Y-%m-%d %H:%M:%S\""; cmd | getline utc_time; close(cmd); print utc_time, $0 }' >>$logfile) | stdbuf --output=L grep -E '\[STAGE\]|\[INFO\]' |
@@ -1649,7 +1713,13 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
 
     # Create a copy of this same script as a command.
     function create_evernode_alias() {
-        ! curl -fsSL $setup_script_url --output $evernode_alias >>$logfile 2>&1 && echo "Error in creating alias." && return 1
+        if [ -n "${LOCAL_INSTALLER_DIR:-}" ]; then
+            local src_setup="$LOCAL_INSTALLER_DIR/setup.sh"
+            [ -f "$src_setup" ] || src_setup="$setup_self_path"
+            ! cp "$src_setup" "$evernode_alias" >>$logfile 2>&1 && echo "Error in creating alias." && return 1
+        else
+            ! curl -fsSL $setup_script_url --output $evernode_alias >>$logfile 2>&1 && echo "Error in creating alias." && return 1
+        fi
         ! chmod +x $evernode_alias >>$logfile 2>&1 && echo "Error in changing permission for the alias." && return 1
         return 0
     }

@@ -25,15 +25,18 @@ fi
 contract_user="$user-secuser"
 cgroupsuffix="-cg"
 user_dir=/home/$user
+sashi_meta_dir="/etc/sashimono/users/$user"
 user_id=$(id -u "$user")
 user_runtime_dir="/run/user/$user_id"
 script_dir=$(dirname "$(realpath "$0")")
 docker_bin=$script_dir/dockerbin
 cleanup_script=/etc/sashimono/cleanup/$user.sh
-npm_resources=$user_dir/.docker/npm_resources
+npm_resources_meta="$sashi_meta_dir/npm_resources"
+npm_resources_legacy="$user_dir/.docker/npm_resources"
 MBXRPL_CONFIG="/etc/sashimono/mb-xrpl/mb-xrpl.cfg"
 gp_udp_port_count=2
 gp_tcp_port_count=2
+osversion=$(grep -ioP '^VERSION_ID=\K.+' /etc/os-release | tr -d '"')
 
 function is_cgroup_v2() {
     # cgroup v2 (unified hierarchy) is mounted as cgroup2fs. Hybrid setups are treated as cgroup v1.
@@ -59,12 +62,19 @@ sudo -u "$user" XDG_RUNTIME_DIR="$user_runtime_dir" systemctl --user stop "$ledg
 sudo -u "$user" XDG_RUNTIME_DIR="$user_runtime_dir" systemctl --user disable "$contract_fs_service"
 sudo -u "$user" XDG_RUNTIME_DIR="$user_runtime_dir" systemctl --user disable "$ledger_fs_service"
 
+if [ -f "/etc/systemd/system/sashi-setup-$user.service" ]; then
+    echo "Stopping and removing root instance setup service."
+    systemctl stop "sashi-setup-$user.service" 2>/dev/null
+    rm -f "/etc/systemd/system/sashi-setup-$user.service"
+fi
+
 if [ -f "$user_dir/.config/systemd/user/instance_setup.service" ]; then
-    echo "Stopping the instance setup service."
+    echo "Stopping the legacy instance setup service."
     sudo -u "$user" XDG_RUNTIME_DIR="$user_runtime_dir" systemctl --user stop instance_setup.service
 fi
 
 echo "Removing the cron jobs of the user."
+rm -f "/etc/cron.d/sashi-$user"
 crontab -u "$user" -r 2>/dev/null
 
 # Uninstall rootless dockerd.
@@ -105,8 +115,9 @@ fi
 rm -rf "/etc/systemd/system/user-$user_id.slice.d"
 systemctl daemon-reload
 
-# Removing applied disk quota of the user before deleting.
-setquota -g -F vfsv0 "$user" 0 0 0 0 /
+# Removing applied disk quota of the user before deleting (handles both group and user quota setups).
+setquota -g -F vfsv0 "$user" 0 0 0 0 / 2>/dev/null || true
+setquota -u "$user" 0 0 0 0 / 2>/dev/null || true
 
 echo "Removing firewall rule allowing hp ports"
 rule_list=$(sudo ufw status)
@@ -163,30 +174,46 @@ for ((i = 0; i < $gp_tcp_port_count; i++)); do
 done
 
 echo "Removing nftables firewall rules of the instance."
-nft delete table inet docker_filter_$user_id 2>/dev/null
+nft delete table inet docker_filter_$user_id 2>/dev/null || true
+nft delete table ip docker_filter_$user_id 2>/dev/null || true
+nft delete table ip6 docker_filter_$user_id 2>/dev/null || true
 
 echo "Deleting contract user '$contract_user'"
 userdel "$contract_user"
 
-if [ -f $cleanup_script ]; then
+# Remove NPMplus entries recorded as data BEFORE running cleanup_script / deleting sashi_meta_dir (never follows symlinks).
+for npm_res_file in "$npm_resources_meta" "$npm_resources_legacy"; do
+    if [ -f "$npm_res_file" ] && [ ! -L "$npm_res_file" ]; then
+        npm_url=$(jq -r ".proxy.npm_url | select( . != null )" "$MBXRPL_CONFIG" 2>/dev/null)
+        npm_token_path=$(jq -r ".proxy.npm_tokenPath | select( . != null )" "$MBXRPL_CONFIG" 2>/dev/null)
+        [ -n "$npm_token_path" ] && npm_token=$(jq -r ".npm.token | select( . != null )" "$npm_token_path" 2>/dev/null)
+        if [ -n "$npm_url" ] && [ -n "$npm_token" ]; then
+            echo "Removing the NPMplus proxy hosts and certificates of the instance ($npm_res_file)."
+            # Reverse order removes proxy hosts before the certificates they use.
+            head -c 65536 "$npm_res_file" | grep -xE '(proxy-hosts|certificates) [0-9]{1,10}' | sort -ur | head -n 100 | while read -r npm_type npm_id; do
+                http_code=$(curl -k -s -m 15 -o /dev/null -w "%{http_code}" -X DELETE -H "Content-Type: application/json; charset=UTF-8" -H "Authorization: Bearer $npm_token" -H "cookie: __Host-Http-token=$npm_token" "$npm_url/api/nginx/$npm_type/$npm_id" 2>/dev/null || echo "err")
+                echo "NPMplus DELETE $npm_type/$npm_id -> HTTP $http_code"
+            done
+        else
+            echo "Warning: NPMplus url or token missing; could not remove entries from $npm_res_file."
+        fi
+    fi
+done
+
+if [ -f "$cleanup_script" ]; then
     echo "Executing cleanup script..."
-    chmod +x $cleanup_script
-    /bin/bash -c $cleanup_script
-    rm "$cleanup_script"
+    chmod +x "$cleanup_script"
+    /bin/bash "$cleanup_script"
+    rm -f "$cleanup_script"
 fi
 
-# The instance's NPMplus entries are read as data, because the file is written by the instance user.
-if [ -f "$npm_resources" ] && [ ! -L "$npm_resources" ]; then
-    npm_url=$(jq -r ".proxy.npm_url | select( . != null )" "$MBXRPL_CONFIG" 2>/dev/null)
-    npm_token_path=$(jq -r ".proxy.npm_tokenPath | select( . != null )" "$MBXRPL_CONFIG" 2>/dev/null)
-    [ -n "$npm_token_path" ] && npm_token=$(jq -r ".npm.token | select( . != null )" "$npm_token_path" 2>/dev/null)
-    if [ -n "$npm_url" ] && [ -n "$npm_token" ]; then
-        echo "Removing the NPMplus proxy hosts and certificates of the instance."
-        # Reverse order removes proxy hosts before the certificates they use.
-        head -c 65536 "$npm_resources" | grep -xE '(proxy-hosts|certificates) [0-9]{1,10}' | sort -ur | head -n 100 | while read -r npm_type npm_id; do
-            curl -k -s -m 10 -X DELETE -H "Content-Type: application/json; charset=UTF-8" -H "Authorization: Bearer $npm_token" "$npm_url/api/nginx/$npm_type/$npm_id" >/dev/null 2>&1
-        done
-    fi
+# Removing root-owned per-instance metadata directory.
+[ -n "$user" ] && rm -rf "$sashi_meta_dir"
+
+# Removing Ubuntu 24.04 per-user AppArmor profile if present.
+if [ "$osversion" == "24.04" ] && [ -f "/etc/apparmor.d/home.${user}.bin.rootlesskit" ]; then
+    echo "Removing AppArmor profile for '$user'."
+    rm -f "/etc/apparmor.d/home.${user}.bin.rootlesskit"
 fi
 
 echo "Deleting user '$user'"

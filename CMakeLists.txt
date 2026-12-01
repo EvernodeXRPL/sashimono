@@ -17,6 +17,8 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Werror")
 add_executable(bootstrap_contract
     evernode-bootstrap-contract/src/bootstrap_contract.cpp
 )
+# Third-party submodule hotpocket_contract.h triggers -Wformat-overflow on GCC 13+ (Ubuntu 24.04).
+target_compile_options(bootstrap_contract PRIVATE -Wno-error=format-overflow)
 
 #-------Sashi CLI-------
 
@@ -62,24 +64,33 @@ add_dependencies(sagent
     sashi
 )
 
+option(SKIP_DELEGATE_HOOK_BUILD "Skip building reputationd/delegate-hook wasm (for native local builds without wasmcc)" OFF)
+
 add_custom_command(TARGET sagent POST_BUILD
-    COMMAND bash -c "cp -r ./dependencies/{hpfs,user-install.sh,dns_evernode.sh,user-uninstall.sh} ./build/"
+    COMMAND bash -c "cp -r ./dependencies/{hpfs,user-install.sh,user-firewall.sh,dns_evernode.sh,user-uninstall.sh} ./build/"
     COMMAND tar xf ./dependencies/contract_template.tar -C ./build/ --no-same-owner
     COMMAND cp ./dependencies/hp.cfg ./build/contract_template/cfg/
     COMMAND cp ./evernode-bootstrap-contract/src/bootstrap_upgrade.sh ./build/contract_template/contract_fs/seed/state/
     COMMAND mv ./build/bootstrap_contract ./build/contract_template/contract_fs/seed/state/
     COMMAND ./installer/docker-install.sh ./build/dockerbin
-    COMMAND npm --prefix ./mb-xrpl install && npm run --prefix ./mb-xrpl build
-    COMMAND npm --prefix ./reputationd install && npm run --prefix ./reputationd build
-    COMMAND npm --prefix ./reputationd/delegate-hook install && npm run --prefix ./reputationd/delegate-hook build
+    COMMAND npm --prefix ./mb-xrpl ci && npm run --prefix ./mb-xrpl build
+    COMMAND ${CMAKE_COMMAND} -E env "PATH=${CMAKE_CURRENT_SOURCE_DIR}/mb-xrpl/node_modules/.bin:$ENV{PATH}" npm --prefix ./reputationd ci
+    COMMAND ${CMAKE_COMMAND} -E env "PATH=${CMAKE_CURRENT_SOURCE_DIR}/mb-xrpl/node_modules/.bin:$ENV{PATH}" npm run --prefix ./reputationd build
 )
+
+if(NOT SKIP_DELEGATE_HOOK_BUILD)
+    add_custom_command(TARGET sagent POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E env "PATH=${CMAKE_CURRENT_SOURCE_DIR}/mb-xrpl/node_modules/.bin:$ENV{PATH}" npm --prefix ./reputationd/delegate-hook ci
+        COMMAND ${CMAKE_COMMAND} -E env "PATH=${CMAKE_CURRENT_SOURCE_DIR}/mb-xrpl/node_modules/.bin:$ENV{PATH}" npm run --prefix ./reputationd/delegate-hook build
+    )
+endif()
 
 target_precompile_headers(sagent PUBLIC src/pchheader.hpp)
 
 # Add target to generate the installer setup.
 add_custom_target(installer
   COMMAND mkdir -p ./build/installer
-  COMMAND bash -c "cp -r ./build/{sagent,sashi,hpfs,user-install.sh,dns_evernode.sh,user-uninstall.sh,contract_template} ./build/installer/"
+  COMMAND bash -c "cp -r ./build/{sagent,sashi,hpfs,user-install.sh,user-firewall.sh,dns_evernode.sh,user-uninstall.sh,contract_template} ./build/installer/"
   COMMAND bash -c "cp -r ./installer/{docker-install.sh,docker-registry-install.sh,docker-registry-uninstall.sh,prereq.sh,sashimono-install.sh,sashimono-uninstall.sh} ./build/installer/"
   COMMAND bash -c "cp -r ./dependencies/{user-cgcreate.sh,libblake3.so} ./build/installer/"
   COMMAND bash -c "cp -r ./evernode-license.pdf ./build/installer/"
@@ -88,12 +99,12 @@ add_custom_target(installer
   COMMAND mkdir -p ./build/installer/reputationd/delegate/
   COMMAND bash -c "cp -r ./reputationd/delegate-hook/dist/hook-setup/* ./build/installer/reputationd/delegate/"
 
-  COMMAND tar cfz ./build/installer.tar.gz --directory=./build/ installer
+  COMMAND tar cfz ./build/installer.tar.gz --sort=name --owner=0 --group=0 --numeric-owner --directory=./build/ installer
   COMMAND rm -r ./build/installer
 
   # js helper for installer setup.
-  COMMAND npm  --prefix ./installer/jshelper install && npm run --prefix ./installer/jshelper build
-  COMMAND tar cfz ./build/setup-jshelper.tar.gz --directory=./installer/jshelper/ dist
+  COMMAND npm --prefix ./installer/jshelper ci && npm run --prefix ./installer/jshelper build
+  COMMAND tar cfz ./build/setup-jshelper.tar.gz --sort=name --owner=0 --group=0 --numeric-owner --directory=./installer/jshelper/ dist
 )
 set_target_properties(installer PROPERTIES EXCLUDE_FROM_ALL TRUE)
 add_dependencies(installer sagent)

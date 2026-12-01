@@ -30,7 +30,13 @@ extra_txn_fee=${23}
 fallback_rippled_servers=${24}
 
 script_dir=$(dirname "$(realpath "$0")")
+# Fallback for upgrades started from a setup.sh older than the firewall service.
+FIREWALL_SERVICE=${FIREWALL_SERVICE:-sashimono-firewall}
 desired_slirp4netns_version="1.2.1"
+desired_slirp4netns_sha256_x86_64="cb1d7b7f9bc946c6179efdb8e069d5ee673c3f135668da6bf54f2ed689981833"
+desired_slirp4netns_sha256_aarch64="da4d301ffe36a0edf1cc769059c1f89eadd1afeba285636bcb2f250a6cffffed"
+desired_acme_sh_version="3.1.6"
+desired_acme_sh_sha256="c7d68b021cfd6380ea83a82962abde5b484779fee0b97d38681dfa1396bbc8d7"
 
 mb_cli_exit_success="MB_CLI_SUCCESS"
 mb_cli_out_prefix="CLI_OUT"
@@ -175,6 +181,11 @@ function call_third_party() {
     return 1
 }
 
+function is_cgroup_v2() {
+    # cgroup v2 (unified hierarchy) is mounted as cgroup2fs. Hybrid setups are treated as cgroup v1.
+    [ "$(stat -fc %T /sys/fs/cgroup/)" == "cgroup2fs" ]
+}
+
 function cgrulesengd_servicename() {
     # Find the cgroups rules engine service.
     local cgrulesengd_filepath=$(grep "ExecStart.*=.*/cgrulesengd$" /etc/systemd/system/*.service | head -1 | awk -F : ' { print $1 } ')
@@ -185,9 +196,19 @@ function cgrulesengd_servicename() {
 }
 
 function set_cpu_info() {
-    [ -z $cpu_model_name ] && cpu_model_name=$(lscpu | grep -i "^Model name:" | sed 's/Model name://g; s/[#$%*@;]//g' | xargs | tr ' ' '_')
-    [ -z $cpu_count ] && cpu_count=$(lscpu | grep -i "^CPU(s):" | sed 's/CPU(s)://g' | xargs)
-    [ -z $cpu_mhz ] && cpu_mhz=$(lscpu | grep -i "^CPU MHz:" | sed 's/CPU MHz://g' | sed 's/\.[0-9]*//g' | xargs)
+    if [ -z "$cpu_model_name" ]; then
+        cpu_model_name=$(grep -m 1 "model name" /proc/cpuinfo | sed -n 's/model name\s*: //p' | sed 's/[#$%*@;]//g' | xargs | tr ' ' '_')
+        [ -z "$cpu_model_name" ] && cpu_model_name=$(lscpu | grep -i "^Model name:" | sed 's/Model name://g; s/[#$%*@;]//g' | xargs | tr ' ' '_')
+    fi
+    if [ -z "$cpu_count" ]; then
+        cpu_count=$(grep -c ^processor /proc/cpuinfo)
+        [ -z "$cpu_count" ] && cpu_count=$(lscpu | grep -i "^CPU(s):" | sed 's/CPU(s)://g' | xargs)
+    fi
+    if [ -z "$cpu_mhz" ]; then
+        cpu_mhz=$(grep -m 1 "cpu MHz" /proc/cpuinfo | sed -n 's/cpu MHz\s*: //p' | sed 's/\.[0-9]*//g' | xargs)
+        [ -z "$cpu_mhz" ] && cpu_mhz=$(lscpu | grep -iE "^CPU( max)? MHz:" | head -1 | sed 's/CPU.*MHz://g; s/\.[0-9]*//g' | xargs)
+    fi
+    [ -n "$cpu_model_name" ] && [ -n "$cpu_count" ] && [ -n "$cpu_mhz" ]
 }
 
 function setup_certbot_renewal() {
@@ -220,6 +241,7 @@ function setup_certbot() {
         local lenc_acc_email=$(call_third_party "certbot show_account" "get current certbot account" 2>/dev/null | grep "Email contact:" | cut -d ':' -f2 | sed 's/ *//g')
 
         # If there's an existing registration with a different email and it has certificates, complain and return.
+        # Registrations without an email show "none", those can be updated safely.
         if [[ ! -z $lenc_acc_email ]] && [[ $lenc_acc_email != $email_address ]]; then
             # If there are certificates complain and return. Otherwise update email.
             local count=$(call_third_party "certbot certificates" "check letsencrypt certificates" 2>/dev/null | grep -c "Certificate Name")
@@ -298,9 +320,38 @@ function check_dependencies() {
     if [ $setup_slirp4netns -gt 0 ]; then
         # Setting up slirp4netns from github (ubuntu package is outdated. We need newer binary for ipv6 outbound address support)
         stage "Setting up slirp4netns"
-        curl -o /tmp/slirp4netns --fail -sL https://github.com/rootless-containers/slirp4netns/releases/download/v$desired_slirp4netns_version/slirp4netns-$(uname -m)
-        chmod +x /tmp/slirp4netns
-        mv /tmp/slirp4netns /usr/bin/
+        local arch expected_slirp_sha256 slirp_tmp
+        arch=$(uname -m)
+        case "$arch" in
+            x86_64) expected_slirp_sha256="$desired_slirp4netns_sha256_x86_64" ;;
+            aarch64) expected_slirp_sha256="$desired_slirp4netns_sha256_aarch64" ;;
+            *) echo "Unsupported architecture for pinned slirp4netns: $arch" && abort ;;
+        esac
+        slirp_tmp=$(mktemp)
+        if curl -o "$slirp_tmp" --fail -sL -m 120 "https://github.com/rootless-containers/slirp4netns/releases/download/v$desired_slirp4netns_version/slirp4netns-$arch" &&
+            sha256sum --status -c <<<"$expected_slirp_sha256  $slirp_tmp"; then
+            install -m 0755 "$slirp_tmp" /usr/bin/slirp4netns
+            rm -f "$slirp_tmp"
+        else
+            rm -f "$slirp_tmp"
+            echo "Error: slirp4netns v$desired_slirp4netns_version ($arch) download or SHA-256 verification failed." && abort
+        fi
+    fi
+
+    if ! command -v nft &>/dev/null; then
+        stage "Installing nftables"
+        apt-get update >/dev/null
+        ! apt-get -y install nftables >/dev/null && echo "Error when installing nftables." && abort
+    fi
+
+    stage "Setting up acme.sh"
+    if curl -o "$SASHIMONO_BIN/acme.sh" --fail -sL -m 60 https://raw.githubusercontent.com/acmesh-official/acme.sh/$desired_acme_sh_version/acme.sh &&
+        sha256sum --status -c <<<"$desired_acme_sh_sha256  $SASHIMONO_BIN/acme.sh"; then
+        chmod +x "$SASHIMONO_BIN/acme.sh"
+    else
+        rm -f "$SASHIMONO_BIN/acme.sh"
+        echo "Error when setting up acme.sh $desired_acme_sh_version."
+        info "Warning: Setting up acme.sh failed. Instances with a custom domain cannot be created until it is installed."
     fi
 }
 
@@ -453,14 +504,16 @@ function upgrade() {
     return 0
 }
 
-# Check cgroup rule config exists.
-[ ! -f /etc/cgred.conf ] && echo "cgroups is not configured. Make sure you've installed and configured cgroup-tools." && exit 1
+# Check cgroup rule config exists (Only required with cgroup v1).
+! is_cgroup_v2 && [ ! -f /etc/cgred.conf ] && echo "cgroups is not configured. Make sure you've installed and configured cgroup-tools." && exit 1
 
 # Stop services before start upgrade.
 if [[ "$UPGRADE" == "1" ]]; then
     systemctl stop $SASHIMONO_SERVICE
     systemctl stop $CGCREATE_SERVICE
-    sudo -u "$MB_XRPL_USER" XDG_RUNTIME_DIR="$mb_user_runtime_dir" systemctl --user stop $MB_XRPL_SERVICE
+    systemctl stop $FIREWALL_SERVICE
+    mb_uid=$(id -u "$MB_XRPL_USER" 2>/dev/null || true)
+    [ -n "$mb_uid" ] && sudo -u "$MB_XRPL_USER" XDG_RUNTIME_DIR="/run/user/$mb_uid" systemctl --user stop $MB_XRPL_SERVICE
 fi
 
 # Create bin and data directories if not exist.
@@ -490,7 +543,7 @@ rm -r "$tmp"
         -out $SASHIMONO_DATA/contract_template/cfg/tlscert.pem -subj "/C=HP/CN=$(jq -r '.hp.host_address' $SASHIMONO_DATA/sa.cfg)"
 
 # Install Sashimono agent binaries into sashimono bin dir.
-cp "$script_dir"/{sagent,hpfs,user-cgcreate.sh,user-install.sh,dns_evernode.sh,user-uninstall.sh,docker-registry-uninstall.sh} $SASHIMONO_BIN
+cp "$script_dir"/{sagent,hpfs,user-cgcreate.sh,user-firewall.sh,user-install.sh,dns_evernode.sh,user-uninstall.sh,docker-registry-uninstall.sh} $SASHIMONO_BIN
 chmod -R +x $SASHIMONO_BIN
 
 # Setup tls certs used for contract instance websockets.
@@ -505,7 +558,7 @@ chmod -R +x $SASHIMONO_BIN
 # Install Sashimono CLI binaries into user bin dir.
 cp "$script_dir"/sashi $USER_BIN
 
-# Check whether denedencies are installed or not. (slirp4netns)
+# Check whether denedencies are installed or not. (slirp4netns, nftables, acme.sh)
 check_dependencies
 
 # Download and install rootless dockerd.
@@ -573,27 +626,36 @@ if [[ "$UPGRADE" == "0" ]] && [ ! -f "$MB_XRPL_CONFIG" ]; then
     stage "Configuring host Xahau account"
     echo "Using registry: $EVERNODE_REGISTRY_ADDRESS"
 
-    ! sudo -u $MB_XRPL_USER MB_DATA_DIR=$MB_XRPL_DATA node $MB_XRPL_BIN new $xrpl_account_address $xrpl_account_secret_path $EVERNODE_GOVERNOR_ADDRESS $inetaddr $lease_amount $rippled_server $email_address $extra_txn_fee $ipv6_subnet $ipv6_net_interface $NETWORK $fallback_rippled_servers && echo "CONFIG_SAVING_FAILURE" && abort
+    ! sudo -u $MB_XRPL_USER MB_DATA_DIR=$MB_XRPL_DATA \
+        PROXY_TLS_TYPE="${PROXY_TLS_TYPE:-}" PROXY_WILDCARD="${PROXY_WILDCARD:-false}" \
+        PROXY_NPM_URL="${PROXY_NPM_URL:-}" PROXY_IP="${PROXY_IP:-}" PROXY_DNS_RESOLVER="${PROXY_DNS_RESOLVER:-1.1.1.1}" \
+        node $MB_XRPL_BIN new $xrpl_account_address $xrpl_account_secret_path $EVERNODE_GOVERNOR_ADDRESS $inetaddr $lease_amount $rippled_server $email_address $extra_txn_fee $ipv6_subnet $ipv6_net_interface $NETWORK $fallback_rippled_servers && echo "CONFIG_SAVING_FAILURE" && abort
 fi
 
 stage "Configuring Sashimono services"
 
-cgrulesengd_service=$(cgrulesengd_servicename)
-[ -z "$cgrulesengd_service" ] && echo "cgroups rules engine service does not exist." && abort
-
-# Setting up cgroup rules with sashiusers group (if not already setup).
-echo "Creating cgroup rules..."
 ! grep -q $SASHIUSER_GROUP /etc/group && ! groupadd $SASHIUSER_GROUP && echo "$SASHIUSER_GROUP group creation failed." && abort
-if ! grep -q $SASHIUSER_GROUP /etc/cgrules.conf; then
-    ! echo "@$SASHIUSER_GROUP       cpu,memory              %u$CG_SUFFIX" >>/etc/cgrules.conf && echo "Cgroup rule creation failed." && abort
-    # Restart the service to apply the cgrules config.
-    echo "Restarting the '$cgrulesengd_service' service."
-    systemctl restart $cgrulesengd_service || abort
+
+if is_cgroup_v2; then
+    # With cgroup v2, resources are limited using systemd user slices which are configured per user.
+    echo "cgroup v2 detected. Using systemd user slices for resource limits."
+else
+    cgrulesengd_service=$(cgrulesengd_servicename)
+    [ -z "$cgrulesengd_service" ] && echo "cgroups rules engine service does not exist." && abort
+
+    # Setting up cgroup rules with sashiusers group (if not already setup).
+    echo "Creating cgroup rules..."
+    if ! grep -q $SASHIUSER_GROUP /etc/cgrules.conf; then
+        ! echo "@$SASHIUSER_GROUP       cpu,memory              %u$CG_SUFFIX" >>/etc/cgrules.conf && echo "Cgroup rule creation failed." && abort
+        # Restart the service to apply the cgrules config.
+        echo "Restarting the '$cgrulesengd_service' service."
+        systemctl restart $cgrulesengd_service || abort
+    fi
 fi
 
 # Install Sashimono Agent cgcreate service.
-# This is a oneshot service which runs once at system startup. The intention is to run 'cgcreate' for
-# all sashimono users every time the system boots up.
+# This is a oneshot service which runs once at system startup. The intention is to apply resource limits for
+# all sashimono users every time the system boots up ('cgcreate' with cgroup v1, systemd user slices with cgroup v2).
 echo "[Unit]
 Description=Sashimono cgroup creation service.
 After=network.target
@@ -604,6 +666,27 @@ Type=oneshot
 ExecStart=$SASHIMONO_BIN/user-cgcreate.sh $SASHIMONO_DATA
 [Install]
 WantedBy=multi-user.target" >/etc/systemd/system/$CGCREATE_SERVICE.service
+
+# Install Sashimono firewall service.
+# This is a oneshot service which applies the nftables firewall rules for all sashimono users every time the system boots up.
+# It runs once the network is online (to detect the host addresses and DNS servers) and before the users' services start.
+# It is also re-run whenever nftables.service is restarted or reloaded, since that flushes the ruleset.
+echo "[Unit]
+Description=Sashimono firewall service.
+Wants=network-online.target
+After=network-online.target nftables.service
+Before=systemd-user-sessions.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+[Service]
+User=root
+Group=root
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$SASHIMONO_BIN/user-firewall.sh $SASHIMONO_DATA
+ExecReload=$SASHIMONO_BIN/user-firewall.sh $SASHIMONO_DATA
+[Install]
+WantedBy=multi-user.target nftables.service" >/etc/systemd/system/$FIREWALL_SERVICE.service
 
 echo "Configuring sashimono agent service..."
 
@@ -660,6 +743,8 @@ WantedBy=multi-user.target" >/etc/systemd/system/$SASHIMONO_SERVICE.service
 systemctl daemon-reload
 systemctl enable $CGCREATE_SERVICE
 systemctl start $CGCREATE_SERVICE
+systemctl enable $FIREWALL_SERVICE
+systemctl start $FIREWALL_SERVICE
 systemctl enable $SASHIMONO_SERVICE
 # Here, $SASHIMONO_SERVICE is only enabled. Not started. It'll be started after pending reboot checks at
 # the bottom of this script.

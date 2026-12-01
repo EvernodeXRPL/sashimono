@@ -88,6 +88,7 @@ int parse_cmd(int argc, char **argv)
     CLI::App *stop = app.add_subcommand("stop", "Stops an instance.");
     CLI::App *destroy = app.add_subcommand("destroy", "Destroys an instance.");
     CLI::App *attach = app.add_subcommand("attach", "Attachs to the bash of a instance.");
+    CLI::App *logs = app.add_subcommand("logs", "Displays and follows logs of an instance.");
 
     // Initialize options.
     std::string json_message;
@@ -107,6 +108,11 @@ int parse_cmd(int argc, char **argv)
     stop->add_option("-n,--name", container_name, "Instance name");
     destroy->add_option("-n,--name", container_name, "Instance name");
     attach->add_option("-n,--name", container_name, "Instance name");
+    logs->add_option("-n,--name", container_name, "Instance name");
+    bool logs_no_follow = false;
+    uint32_t logs_tail = 100;
+    logs->add_flag("--no-follow", logs_no_follow, "Print logs and exit without following");
+    logs->add_option("--tail", logs_tail, "Number of lines to show from the end of logs (0 = all, default: 100)");
 
     CLI11_PARSE(app, argc, argv);
 
@@ -214,6 +220,11 @@ int parse_cmd(int argc, char **argv)
     {
         return execute_cli([&]()
                            { return cli::docker_exec("attach", container_name); });
+    }
+    else if (logs->parsed() && !container_name.empty())
+    {
+        return execute_cli([&]()
+                           { return cli::docker_exec("logs", container_name, !logs_no_follow, logs_tail); });
     }
 
     std::cout << app.help();

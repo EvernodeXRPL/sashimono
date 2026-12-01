@@ -848,12 +848,43 @@ class MessageBoard {
         this.#leaseUpdateLock = false;
     }
 
+    #getAcquireTimeouts() {
+        let sashiTimeouts = null;
+        try {
+            const sashiConfig = ConfigHelper.readSashiConfig(this.sashiConfigPath);
+            sashiTimeouts = sashiConfig?.timeouts || null;
+        } catch (e) {
+            console.warn(`Could not read timeouts from ${this.sashiConfigPath}, using defaults.`);
+        }
+
+        const configuredAcquire = Number(sashiTimeouts?.acquire_lease_secs);
+        const configuredWait = Number(sashiTimeouts?.acquire_wait_secs);
+
+        // Honor explicit sa.cfg timeouts (allowing hosts to configure shorter or longer windows);
+        // fall back to default 8m / 4m (or on-ledger leaseAcquireWindow ratio if larger) when unset.
+        const acquireTimeoutSecs = (Number.isFinite(configuredAcquire) && configuredAcquire >= 10)
+            ? configuredAcquire
+            : Math.max(
+                this.hostClient.config.leaseAcquireWindow * appenv.ACQUIRE_LEASE_TIMEOUT_THRESHOLD,
+                appenv.DEFAULT_ACQUIRE_LEASE_TIMEOUT_SECS
+            );
+
+        const waitTimeoutSecs = (Number.isFinite(configuredWait) && configuredWait >= 10)
+            ? configuredWait
+            : Math.max(
+                this.hostClient.config.leaseAcquireWindow * appenv.ACQUIRE_LEASE_WAIT_TIMEOUT_THRESHOLD,
+                appenv.DEFAULT_ACQUIRE_LEASE_WAIT_TIMEOUT_SECS
+            );
+
+        return { acquireTimeoutSecs, waitTimeoutSecs };
+    }
+
     async #pruneOrphanLeases(isStartup = false) {
         // Note: If this is soft deletion we need to handle the destroyed status and replace deleteLeaseRecord with changing the status.
 
         // Get the records which are created before an acquire timeout x 2.
-        // leaseAcqureWindow is in seconds.
-        const timeoutSecs = (this.hostClient.config.leaseAcquireWindow * appenv.ACQUIRE_LEASE_TIMEOUT_THRESHOLD) * 2;
+        const { acquireTimeoutSecs } = this.#getAcquireTimeouts();
+        const timeoutSecs = acquireTimeoutSecs * 2;
         const timeMargin = new Date(Date.now() - (1000 * timeoutSecs));
 
         this.sashiDb.open();
@@ -1328,10 +1359,13 @@ class MessageBoard {
             // Wait until the sashi cli is available.
             await this.sashiCli.wait();
 
+            // Read acquire & queue-wait timeouts from sa.cfg (defaults to 8m acquire / 4m wait).
+            const { acquireTimeoutSecs, waitTimeoutSecs } = this.#getAcquireTimeouts();
+
             // Number of validated ledgers passed while processing the last request.
             let diff = evernode.UtilHelpers.getCurrentUnixTime() - startingValidatedTime;
-            // Give-up the acquiring process if processing the last request takes more than 40% of allowed window(Window is in seconds).
-            let threshold = this.hostClient.config.leaseAcquireWindow * appenv.ACQUIRE_LEASE_WAIT_TIMEOUT_THRESHOLD;
+            // Give-up the acquiring process if waiting on sashi CLI exceeds the configured wait timeout.
+            let threshold = waitTimeoutSecs;
             if (diff > threshold) {
                 console.error(`Sashimono busy timeout. Took: ${diff} seconds. Threshold: ${threshold} seconds`);
                 // Update the lease status of the request to 'SashiTimeout'.
@@ -1344,8 +1378,8 @@ class MessageBoard {
 
                 // Number of validated ledgers passed while the instance is created.
                 diff = evernode.UtilHelpers.getCurrentUnixTime() - startingValidatedTime;
-                // Give-up the acquiring process if the instance creation itself takes more than 80% of allowed window(in seconds).
-                threshold = this.hostClient.config.leaseAcquireWindow * appenv.ACQUIRE_LEASE_TIMEOUT_THRESHOLD;
+                // Give-up the acquiring process if instance creation exceeds the configured acquire timeout.
+                threshold = acquireTimeoutSecs;
                 if (diff > threshold) {
                     console.error(`Instance creation timeout. Took: ${diff} seconds. Threshold: ${threshold} seconds`);
                     // Update the lease status of the request to 'SashiTimeout'.
@@ -1398,7 +1432,19 @@ class MessageBoard {
                             if (uriInfo.outboundIP)
                                 createRes.content.outbound_ip = uriInfo.outboundIP.address;
                             delete createRes.content.ip;
-                            const options = instanceRequirements?.messageKey ? { messageKey: instanceRequirements.messageKey } : {};
+                            let options = {};
+                            if (instanceRequirements?.messageKey) {
+                                options = { messageKey: instanceRequirements.messageKey };
+                            } else {
+                                // Fallback to unencrypted (0x00) base64 memo if the tenant has no on-ledger MessageKey
+                                // (e.g. Xaman / hardware wallets without family-seed access); clients pass 0x00 straight through.
+                                const tenantAcc = new evernode.XrplAccount(tenantAddress, null, { xrplApi: this.xrplApi });
+                                const onLedgerMsgKey = await tenantAcc.getMessageKey().catch(() => null);
+                                if (!onLedgerMsgKey) {
+                                    console.log(`Tenant ${tenantAddress} has no on-ledger MessageKey; using unencrypted acquireSuccess pass-through.`);
+                                    options = { messageKey: 'none' };
+                                }
+                            }
                             await this.hostClient.acquireSuccess(acquireRefId, tenantAddress, createRes, { submissionRef: submissionRefs?.refs[1], ...options });
 
                             // Update the database for acquired record.

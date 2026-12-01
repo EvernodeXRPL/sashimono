@@ -31,7 +31,7 @@ namespace cli
 
     int list();
 
-    int docker_exec(std::string_view type, std::string_view container_name);
+    int docker_exec(std::string_view type, std::string_view container_name, bool follow_logs = true, uint32_t tail_lines = 100);
 
     void print_to_table(const jsoncons::json &list, const std::vector<std::pair<std::string, std::string>> &columns);
 

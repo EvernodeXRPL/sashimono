@@ -1,5 +1,9 @@
 #include "pchheader.hpp"
 #include "cli-manager.hpp"
+#include <cctype>
+#include <cstdio>
+#include <fstream>
+#include <sys/wait.h>
 
 namespace cli
 {
@@ -12,7 +16,96 @@ namespace cli
     constexpr const char *MSG_BASIC = "{\"type\":\"%s\",\"container_name\":\"%s\"}";
     constexpr const char *MSG_CREATE = "{\"type\":\"create\",\"container_name\":\"%s\",\"owner_pubkey\":\"%s\",\"contract_id\":\"%s\",\"image\":\"%s\",\"outbound_ipv6\":\"%s\",\"outbound_net_interface\":\"%s\",\"config\":{}}";
 
-    constexpr const char *DOCKER_ATTACH = "DOCKER_HOST=unix:///run/user/$(id -u %s)/docker.sock %s/dockerbin/docker attach --detach-keys=\"ctrl-c\" %s";
+    static std::string shell_quote_arg(std::string_view arg)
+    {
+        std::string out;
+        out.reserve(arg.size() + 2);
+        out.push_back('\'');
+        for (const char c : arg)
+        {
+            if (c == '\'')
+                out.append("'\\''");
+            else
+                out.push_back(c);
+        }
+        out.push_back('\'');
+        return out;
+    }
+
+    static bool is_valid_username(std::string_view user)
+    {
+        if (user.empty() || user.size() > 64)
+            return false;
+        for (const char c : user)
+        {
+            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-')
+                return false;
+        }
+        return true;
+    }
+
+    static bool is_valid_container_name(std::string_view name)
+    {
+        if (name.empty() || name.size() > 128)
+            return false;
+        for (const char c : name)
+        {
+            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-' && c != '.')
+                return false;
+        }
+        return true;
+    }
+
+    static std::string swarm_service_name(std::string_view container_name)
+    {
+        return std::string(container_name.size() > 63 ? container_name.substr(0, 63) : container_name);
+    }
+
+    static bool is_swarm_instance(std::string_view user)
+    {
+        const std::string cfg_path = std::string(DATA_DIR) + "/users/" + std::string(user) + "/container.cfg";
+        std::ifstream ifs(cfg_path);
+        if (!ifs.is_open())
+            return false;
+        try
+        {
+            jsoncons::json cfg = jsoncons::json::parse(ifs);
+            return cfg.contains("mode") && cfg["mode"].as<std::string>() == "swarm";
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    static std::string resolve_swarm_container_id(std::string_view user, std::string_view svc_name, bool include_stopped)
+    {
+        const std::string docker_bin = ctx.sashimono_dir + "/dockerbin/docker";
+        const std::string filter = "label=com.docker.swarm.service.name=" + std::string(svc_name);
+        const std::string cmd = "DOCKER_HOST=unix:///run/user/$(id -u " + shell_quote_arg(user) + ")/docker.sock " +
+                                shell_quote_arg(docker_bin) + (include_stopped ? " ps -aq --filter " : " ps -q --filter ") +
+                                shell_quote_arg(filter) + " 2>/dev/null";
+        FILE *fp = popen(cmd.c_str(), "r");
+        if (!fp)
+            return "";
+        char buf[128] = {0};
+        std::string cid;
+        if (fgets(buf, sizeof(buf), fp) != nullptr)
+        {
+            cid = buf;
+            while (!cid.empty() && (cid.back() == '\n' || cid.back() == '\r' || cid.back() == ' '))
+                cid.pop_back();
+        }
+        pclose(fp);
+        if (cid.size() < 12 || cid.size() > 64)
+            return "";
+        for (const char c : cid)
+        {
+            if (!std::isxdigit(static_cast<unsigned char>(c)))
+                return "";
+        }
+        return cid;
+    }
 
     cli_context ctx;
 
@@ -261,13 +354,21 @@ namespace cli
     }
 
     /**
-     * Execute and docker command in a givent container.
-     * @param type Type of the command.
-     * @param container_name Name of the contract.
+     * Execute a docker command (attach or logs) against a given instance (standalone or Swarm).
+     * @param type Type of the command ("attach" or "logs").
+     * @param container_name Name of the instance.
+     * @param follow_logs Whether to follow logs live (logs only).
+     * @param tail_lines Number of recent lines to show (0 = all, logs only).
      * @return 0 on success, -1 on error.
      */
-    int docker_exec(std::string_view type, std::string_view container_name)
+    int docker_exec(std::string_view type, std::string_view container_name, bool follow_logs, uint32_t tail_lines)
     {
+        if (!is_valid_container_name(container_name))
+        {
+            std::cerr << "Invalid instance name." << std::endl;
+            return -1;
+        }
+
         std::string msg, output;
         msg.resize(38 + container_name.size());
         sprintf(msg.data(), MSG_BASIC, "inspect", container_name.data());
@@ -306,27 +407,76 @@ namespace cli
             return -1;
         }
 
-        if (user.empty())
+        if (!is_valid_username(user))
         {
             std::cerr << "Invalid user." << std::endl;
             return -1;
         }
 
+        const std::string docker_bin = ctx.sashimono_dir + "/dockerbin/docker";
+        const std::string docker_prefix = "DOCKER_HOST=unix:///run/user/$(id -u " + shell_quote_arg(user) + ")/docker.sock " + shell_quote_arg(docker_bin);
+        const bool swarm = is_swarm_instance(user);
+        const std::string svc_name = swarm_service_name(container_name);
+
         if (type == "attach")
         {
-            const int len = 75 + user.length() + ctx.sashimono_dir.length() + container_name.length();
-            char command[len];
-            sprintf(command, DOCKER_ATTACH, user.data(), ctx.sashimono_dir.data(), container_name.data());
+            std::string target(container_name);
+            if (swarm)
+            {
+                const std::string cid = resolve_swarm_container_id(user, svc_name, false);
+                if (cid.empty())
+                {
+                    std::cerr << "No running Swarm task container found for service '" << svc_name
+                              << "' (the service may be stopped, restarting, or Swarm-locked)." << std::endl
+                              << "Use 'sashi logs -n " << container_name << "' to inspect logs." << std::endl;
+                    return -1;
+                }
+                target = cid;
+            }
+
+            const std::string command = docker_prefix + " attach --detach-keys=\"ctrl-c\" " + shell_quote_arg(target);
             std::cout << "ctrl+C to detach." << std::endl;
-            return system(command) == 0 ? 0 : -1;
+            const int rc = system(command.c_str());
+            if (rc != 0 && swarm)
+            {
+                std::cerr << "Note: If the AuthZ firewall blocks /attach on this instance, use 'sashi logs -n "
+                          << container_name << "' to follow container logs." << std::endl;
+            }
+            return rc == 0 ? 0 : -1;
+        }
+        else if (type == "logs")
+        {
+            const std::string follow_flag = follow_logs ? " -f" : "";
+            const std::string tail_flag = " --tail " + (tail_lines > 0 ? std::to_string(tail_lines) : std::string("all"));
+            std::string command;
+
+            if (swarm)
+            {
+                std::string cid = resolve_swarm_container_id(user, svc_name, false);
+                if (cid.empty())
+                    cid = resolve_swarm_container_id(user, svc_name, true);
+                if (!cid.empty())
+                    command = docker_prefix + " logs" + follow_flag + tail_flag + " " + shell_quote_arg(cid);
+                else
+                    command = docker_prefix + " service logs" + follow_flag + tail_flag + " " + shell_quote_arg(svc_name);
+            }
+            else
+            {
+                command = docker_prefix + " logs" + follow_flag + tail_flag + " " + shell_quote_arg(container_name);
+            }
+
+            if (follow_logs)
+                std::cout << "ctrl+C to stop following logs." << std::endl;
+            const int rc = system(command.c_str());
+            if (rc == 0 || (WIFSIGNALED(rc) && WTERMSIG(rc) == SIGINT) || (WIFEXITED(rc) && WEXITSTATUS(rc) == 130))
+                return 0;
+            return -1;
         }
         else
         {
             std::cerr << "Invalid docker command type." << std::endl;
             return -1;
         }
-
-        return 0;
     }
 
     void print_to_table(const jsoncons::json &list, const std::vector<std::pair<std::string, std::string>> &columns)

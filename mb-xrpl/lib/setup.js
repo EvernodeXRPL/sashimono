@@ -70,7 +70,7 @@ class Setup {
         };
 
         cfg.evrpanel = {
-            reserveEmptyRepSlot: "true",
+            reserveEmptyRepSlot: "false",
             hostAccessWhitelist: [],
             shareXahauNode: "false",
             shareXRPLNode: "false",

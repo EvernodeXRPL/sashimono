@@ -140,6 +140,22 @@ function is_cgroup_v2() {
     [ "$(stat -fc %T /sys/fs/cgroup/)" == "cgroup2fs" ]
 }
 
+function v1_cgroup_limited() {
+    local cg_name="$user$cgroupsuffix"
+    local cpu_quota_file="/sys/fs/cgroup/cpu/$cg_name/cpu.cfs_quota_us"
+    local mem_limit_file="/sys/fs/cgroup/memory/$cg_name/memory.limit_in_bytes"
+    [ -r "$cpu_quota_file" ] && [ -r "$mem_limit_file" ] || return 1
+
+    local cur_quota cur_mem expected_mem_bytes
+    cur_quota=$(cat "$cpu_quota_file" 2>/dev/null || true)
+    cur_mem=$(cat "$mem_limit_file" 2>/dev/null || true)
+    expected_mem_bytes=$((memory * 1024))
+
+    [[ "$cur_quota" =~ ^[0-9]+$ ]] && [ "$cur_quota" -gt 0 ] || return 1
+    [[ "$cur_mem" =~ ^[0-9]+$ ]] && [ "$cur_mem" -gt 0 ] && [ "$cur_mem" -le "$expected_mem_bytes" ] || return 1
+    return 0
+}
+
 function dockerd_in_user_slice() {
     local pid
     pid=$(pgrep -u "$user" -x dockerd | head -1 || true)
@@ -148,14 +164,26 @@ function dockerd_in_user_slice() {
     cgroups=$(cat "/proc/$pid/cgroup") || return 1
 
     local slice_path="/user.slice/user-$user_id.slice"
+    local v1_cg_path="/$user$cgroupsuffix"
+    local is_v2=false
+    is_cgroup_v2 && is_v2=true
+
     local controller path
     for controller in cpu memory; do
         path=$(awk -F: -v c="$controller" '{ n = split($2, ctrls, ","); for (i = 1; i <= n; i++) if (ctrls[i] == c) { print $3; exit } }' <<<"$cgroups")
         [ -z "$path" ] && path=$(awk -F: '$1 == "0" && $2 == "" { print $3; exit }' <<<"$cgroups")
-        if [[ "$path" != "$slice_path" && "$path" != "$slice_path/"* ]]; then
-            echo "dockerd of $user is in the $controller cgroup '$path', which is outside $slice_path."
+        if [[ "$path" == "$slice_path" || "$path" == "$slice_path/"* ]]; then
+            continue
+        fi
+        if [[ "$is_v2" == "false" && ( "$path" == "$v1_cg_path" || "$path" == "$v1_cg_path/"* ) ]]; then
+            if v1_cgroup_limited; then
+                continue
+            fi
+            echo "dockerd of $user is in cgroup v1 '$path', but $v1_cg_path does not have active CPU/memory limits."
             return 1
         fi
+        echo "dockerd of $user is in the $controller cgroup '$path', which is outside $slice_path."
+        return 1
     done
     return 0
 }
@@ -497,9 +525,10 @@ if os.path.exists(db_path):
     finally:
         conn.close()
 
-# If reputation is already active, remaining slots are open for normal tenants.
-# Otherwise, at least 1 empty slot must remain free AFTER this deployment completes: (active_count + 1) < max_cnt.
-if rep_running:
+# Single-slot hosts cannot reserve a slot without blocking all normal tenant leases.
+if max_cnt <= 1:
+    print(f"ALLOW|single_slot_host|{active_count}|{max_cnt}")
+elif rep_running:
     print(f"ALLOW|reputation_already_running|{active_count}|{max_cnt}")
 elif (active_count + 1) < max_cnt:
     print(f"ALLOW|slot_available_after_deploy|{active_count}|{max_cnt}")
@@ -572,13 +601,22 @@ systemctl daemon-reload || rollback "SLICE_ERR"
 if ! is_cgroup_v2; then
     v1_cpu_quota=$((cores * cpu / 10))
     [ "$v1_cpu_quota" -lt 1000 ] && v1_cpu_quota=1000
-    if command -v cgcreate &>/dev/null && [ -d /sys/fs/cgroup/cpu ] && [ -d /sys/fs/cgroup/memory ]; then
-        cgcreate -g "cpu:$user$cgroupsuffix" &&
-            echo "100000" >"/sys/fs/cgroup/cpu/$user$cgroupsuffix/cpu.cfs_period_us" &&
+    v1_memsw=$swapmem
+    [ "$v1_memsw" -lt "$memory" ] && v1_memsw=$memory
+    if [ -d /sys/fs/cgroup/cpu ] && [ -d /sys/fs/cgroup/memory ]; then
+        if command -v cgcreate &>/dev/null; then
+            cgcreate -g "cpu:$user$cgroupsuffix" || rollback "CGROUP_CPU_CREAT"
+            cgcreate -g "memory:$user$cgroupsuffix" || rollback "CGROUP_MEM_CREAT"
+        else
+            mkdir -p "/sys/fs/cgroup/cpu/$user$cgroupsuffix" || rollback "CGROUP_CPU_CREAT"
+            mkdir -p "/sys/fs/cgroup/memory/$user$cgroupsuffix" || rollback "CGROUP_MEM_CREAT"
+        fi
+        echo "100000" >"/sys/fs/cgroup/cpu/$user$cgroupsuffix/cpu.cfs_period_us" &&
             echo "$v1_cpu_quota" >"/sys/fs/cgroup/cpu/$user$cgroupsuffix/cpu.cfs_quota_us" || rollback "CGROUP_CPU_CREAT"
-        cgcreate -g "memory:$user$cgroupsuffix" &&
-            echo "${memory}K" >"/sys/fs/cgroup/memory/$user$cgroupsuffix/memory.limit_in_bytes" &&
-            echo "${swapmem}K" >"/sys/fs/cgroup/memory/$user$cgroupsuffix/memory.memsw.limit_in_bytes" || rollback "CGROUP_MEM_CREAT"
+        echo "${memory}K" >"/sys/fs/cgroup/memory/$user$cgroupsuffix/memory.limit_in_bytes" || rollback "CGROUP_MEM_CREAT"
+        if [ -f "/sys/fs/cgroup/memory/$user$cgroupsuffix/memory.memsw.limit_in_bytes" ]; then
+            echo "${v1_memsw}K" >"/sys/fs/cgroup/memory/$user$cgroupsuffix/memory.memsw.limit_in_bytes" || rollback "CGROUP_MEM_CREAT"
+        fi
     fi
 fi
 

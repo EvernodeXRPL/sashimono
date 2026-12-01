@@ -67,7 +67,10 @@
     jshelper_url="$resource_storage/setup-jshelper.tar.gz"
 
     installer_version_timestamp_file="installer.version.timestamp"
-    setup_helper_dir="/tmp/evernode-setup-helpers"
+    setup_helper_dir=$(mktemp -d /tmp/evernode-setup-helpers.XXXXXX) || { echo "Failed to create secure temporary helper directory."; exit 1; }
+    chmod 0755 "$setup_helper_dir"
+    chown root:root "$setup_helper_dir" 2>/dev/null || true
+    trap 'rm -rf "$setup_helper_dir" 2>/dev/null || true' EXIT
     nodejs_util_bin="/usr/bin/node"
     jshelper_bin="$setup_helper_dir/jshelper/index.js"
     config_json_path="$setup_helper_dir/configuration.json"
@@ -358,7 +361,8 @@
     function download_public_config() {
         [ ! -z $1 ] && config_path="$1"
         echomult "\nDownloading Environment configuration...\n"
-        sudo -u $noroot_user curl $config_url --output $config_json_path
+        curl -fsSL "$config_url" --output "$config_json_path"
+        chmod 0644 "$config_json_path" 2>/dev/null || true
 
         # Network config selection.
 
@@ -382,21 +386,23 @@
 
         echo "Downloading setup support files..."
 
-        local jshelper_dir=$(dirname $jshelper_bin)
-        rm -r $jshelper_dir >/dev/null 2>&1
-        sudo -u $noroot_user mkdir -p $jshelper_dir
-        chmod -R 777 $(dirname $jshelper_dir)
+        local jshelper_dir=$(dirname "$jshelper_bin")
+        rm -rf "$jshelper_dir" >/dev/null 2>&1
+        mkdir -p "$jshelper_dir"
+        chown root:root "$setup_helper_dir" "$jshelper_dir" 2>/dev/null || true
+        chmod 0755 "$setup_helper_dir" "$jshelper_dir"
 
         if [ ! -f "$jshelper_bin" ]; then
-            pushd $jshelper_dir >/dev/null 2>&1
+            pushd "$jshelper_dir" >/dev/null 2>&1
             if [ -n "${LOCAL_INSTALLER_DIR:-}" ] && [ -f "$LOCAL_INSTALLER_DIR/setup-jshelper.tar.gz" ]; then
                 cp "$LOCAL_INSTALLER_DIR/setup-jshelper.tar.gz" jshelper.tar.gz
-                chown "$noroot_user" jshelper.tar.gz 2>/dev/null || true
             else
-                sudo -u $noroot_user curl -L $jshelper_url --output jshelper.tar.gz
+                curl -fsSL "$jshelper_url" --output jshelper.tar.gz
             fi
-            sudo -u $noroot_user tar zxf jshelper.tar.gz --strip-components=1
-            rm jshelper.tar.gz
+            tar zxf jshelper.tar.gz --strip-components=1
+            rm -f jshelper.tar.gz
+            chown -R root:root "$jshelper_dir" 2>/dev/null || true
+            chmod -R go-w,a+rX "$jshelper_dir"
             popd >/dev/null 2>&1
         fi
         [ ! -f "$jshelper_bin" ] && echo "Could not download helper tool for setup checks." && exit 1
@@ -405,48 +411,56 @@
 
     function exec_jshelper() {
 
-        # Create fifo file to read response data from the helper script.
-        local resp_file=$setup_helper_dir/helper_fifo
-        [ -p $resp_file ] || sudo -u $noroot_user mkfifo $resp_file
+        # Create private per-user fifo dir so unprivileged helper cannot tamper with root-owned jshelper files.
+        local fifo_dir="$setup_helper_dir/run"
+        mkdir -p "$fifo_dir"
+        chown "$noroot_user:$noroot_user" "$fifo_dir" 2>/dev/null || true
+        chmod 0700 "$fifo_dir"
+        local resp_file="$fifo_dir/helper_fifo"
+        [ -p "$resp_file" ] || sudo -u "$noroot_user" mkfifo "$resp_file"
 
         # Execute js helper asynchronously while collecting response to fifo file.
         [ "$fallback_rippled_servers" != "-" ] && local fb_server_param="fallback-servers:$fallback_rippled_servers"
 
         if echo "${verbose_required_ops[*]}" | grep -qiw "$1"; then
-            sudo -u $noroot_user RESPFILE=$resp_file $nodejs_util_bin $jshelper_bin "$@" "network:$NETWORK" "$fb_server_param" 2>&1 &
+            sudo -u "$noroot_user" RESPFILE="$resp_file" "$nodejs_util_bin" "$jshelper_bin" "$@" "network:$NETWORK" "$fb_server_param" 2>&1 &
         else
-            sudo -u $noroot_user RESPFILE=$resp_file $nodejs_util_bin $jshelper_bin "$@" "network:$NETWORK" "$fb_server_param" >/dev/null 2>&1 &
+            sudo -u "$noroot_user" RESPFILE="$resp_file" "$nodejs_util_bin" "$jshelper_bin" "$@" "network:$NETWORK" "$fb_server_param" >/dev/null 2>&1 &
         fi
 
         local pid=$!
-        local result=$(cat $resp_file) && [ "$result" != "-" ] && echo $result
+        local result=$(cat "$resp_file") && [ "$result" != "-" ] && echo "$result"
 
         # Wait for js helper to exit and reflect the error exit code in this function return.
-        wait $pid && [ $? -eq 0 ] && rm $resp_file && return 0
-        rm -rf $resp_file && return 1
+        wait $pid && [ $? -eq 0 ] && rm -f "$resp_file" && return 0
+        rm -rf "$resp_file" && return 1
     }
 
     function exec_jshelper_root() {
 
-        # Create fifo file to read response data from the helper script.
-        local resp_file=$setup_helper_dir/helper_fifo
-        [ -p $resp_file ] || mkfifo $resp_file
+        # Create root-only fifo dir (0700) inside root-owned mktemp helper dir.
+        local fifo_dir="$setup_helper_dir/root-run"
+        mkdir -p "$fifo_dir"
+        chown root:root "$fifo_dir" 2>/dev/null || true
+        chmod 0700 "$fifo_dir"
+        local resp_file="$fifo_dir/helper_fifo"
+        [ -p "$resp_file" ] || mkfifo "$resp_file"
 
         # Execute js helper asynchronously while collecting response to fifo file.
         [ "$fallback_rippled_servers" != "-" ] && local fb_server_param="fallback-servers:$fallback_rippled_servers"
 
         if echo "${verbose_required_ops[*]}" | grep -qiw "$1"; then
-            RESPFILE=$resp_file $nodejs_util_bin $jshelper_bin "$@" "network:$NETWORK" "$fb_server_param" 2>&1 &
+            RESPFILE="$resp_file" "$nodejs_util_bin" "$jshelper_bin" "$@" "network:$NETWORK" "$fb_server_param" 2>&1 &
         else
-            RESPFILE=$resp_file $nodejs_util_bin $jshelper_bin "$@" "network:$NETWORK" "$fb_server_param" >/dev/null 2>&1 &
+            RESPFILE="$resp_file" "$nodejs_util_bin" "$jshelper_bin" "$@" "network:$NETWORK" "$fb_server_param" >/dev/null 2>&1 &
         fi
 
         local pid=$!
-        local result=$(cat $resp_file) && [ "$result" != "-" ] && echo $result
+        local result=$(cat "$resp_file") && [ "$result" != "-" ] && echo "$result"
 
         # Wait for js helper to exit and reflect the error exit code in this function return.
-        wait $pid && [ $? -eq 0 ] && rm $resp_file && return 0
-        rm -rf $resp_file && return 1
+        wait $pid && [ $? -eq 0 ] && rm -f "$resp_file" && return 0
+        rm -rf "$resp_file" && return 1
     }
 
     function resolve_filepath() {

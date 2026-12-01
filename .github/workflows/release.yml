@@ -8,9 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional tag name to publish a GitHub prerelease (leave blank to only upload build artifacts)"
+        description: "Optional tag name to publish a GitHub release (leave blank to only upload build artifacts)"
         required: false
         default: ""
+      prerelease:
+        description: "Mark release as prerelease (auto-detected from hyphenated tags on tag push)"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -61,16 +66,21 @@ jobs:
 
       - name: Prepare release assets
         run: |
-          owner="${TARGET_REPO%%/*}"
-          name="${TARGET_REPO#*/}"
           mkdir -p dist
           cp build/installer.tar.gz build/setup-jshelper.tar.gz dist/
-          sed -E \
-            -e "s|^([[:space:]]*repo_owner=).*|\1\"${owner}\"|" \
-            -e "s|^([[:space:]]*repo_name=).*|\1\"${name}\"|" \
-            installer/setup.sh >dist/setup.sh
-          grep -Eq "^[[:space:]]*repo_owner=\"${owner}\"$" dist/setup.sh
-          grep -Eq "^[[:space:]]*repo_name=\"${name}\"$" dist/setup.sh
+          if [ -n "${{ vars.RESOURCES_REPO }}" ]; then
+            owner="${TARGET_REPO%%/*}"
+            name="${TARGET_REPO#*/}"
+            sed -E \
+              -e "s|^([[:space:]]*repo_owner=).*|\1\"${owner}\"|" \
+              -e "s|^([[:space:]]*repo_name=).*|\1\"${name}\"|" \
+              installer/setup.sh >dist/setup.sh
+            grep -Eq "^[[:space:]]*repo_owner=\"${owner}\"$" dist/setup.sh
+            grep -Eq "^[[:space:]]*repo_name=\"${name}\"$" dist/setup.sh
+          else
+            # Keep definitions.json & license URLs pointed at EvernodeXRPL/evernode-resources when RESOURCES_REPO is unset.
+            cp installer/setup.sh dist/setup.sh
+          fi
           (cd dist && sha256sum installer.tar.gz setup-jshelper.tar.gz setup.sh >SHA256SUMS)
           ls -lh dist/
 
@@ -92,14 +102,25 @@ jobs:
           name: release-assets
           path: dist
 
-      - name: Create prerelease
+      - name: Create release
         env:
           GH_TOKEN: ${{ secrets.RESOURCES_TOKEN || secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          BUILD_SHA: ${{ github.sha }}
           SOURCE_COMMIT: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
         run: |
+          PRE_FLAG=()
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            [ "$INPUT_PRERELEASE" = "true" ] && PRE_FLAG+=(--prerelease)
+          else
+            # Tags containing a hyphen (e.g. v1.0.1-rc1, v1.0.1-ep1) are prereleases; clean tags (e.g. v1.0.1) are full releases.
+            [[ "$TAG" == *-* ]] && PRE_FLAG+=(--prerelease)
+          fi
           gh release create "$TAG" dist/* \
             --repo "$TARGET_REPO" \
+            --target "$BUILD_SHA" \
             --title "$TAG" \
             --notes "Built from $SOURCE_COMMIT" \
-            --prerelease
+            "${PRE_FLAG[@]}"

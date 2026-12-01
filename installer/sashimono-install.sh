@@ -33,6 +33,8 @@ script_dir=$(dirname "$(realpath "$0")")
 # Fallback for upgrades started from a setup.sh older than the firewall service.
 FIREWALL_SERVICE=${FIREWALL_SERVICE:-sashimono-firewall}
 desired_slirp4netns_version="1.2.1"
+desired_slirp4netns_sha256_x86_64="cb1d7b7f9bc946c6179efdb8e069d5ee673c3f135668da6bf54f2ed689981833"
+desired_slirp4netns_sha256_aarch64="da4d301ffe36a0edf1cc769059c1f89eadd1afeba285636bcb2f250a6cffffed"
 desired_acme_sh_version="3.1.6"
 desired_acme_sh_sha256="c7d68b021cfd6380ea83a82962abde5b484779fee0b97d38681dfa1396bbc8d7"
 
@@ -318,9 +320,22 @@ function check_dependencies() {
     if [ $setup_slirp4netns -gt 0 ]; then
         # Setting up slirp4netns from github (ubuntu package is outdated. We need newer binary for ipv6 outbound address support)
         stage "Setting up slirp4netns"
-        curl -o /tmp/slirp4netns --fail -sL https://github.com/rootless-containers/slirp4netns/releases/download/v$desired_slirp4netns_version/slirp4netns-$(uname -m)
-        chmod +x /tmp/slirp4netns
-        mv /tmp/slirp4netns /usr/bin/
+        local arch expected_slirp_sha256 slirp_tmp
+        arch=$(uname -m)
+        case "$arch" in
+            x86_64) expected_slirp_sha256="$desired_slirp4netns_sha256_x86_64" ;;
+            aarch64) expected_slirp_sha256="$desired_slirp4netns_sha256_aarch64" ;;
+            *) echo "Unsupported architecture for pinned slirp4netns: $arch" && abort ;;
+        esac
+        slirp_tmp=$(mktemp)
+        if curl -o "$slirp_tmp" --fail -sL -m 120 "https://github.com/rootless-containers/slirp4netns/releases/download/v$desired_slirp4netns_version/slirp4netns-$arch" &&
+            sha256sum --status -c <<<"$expected_slirp_sha256  $slirp_tmp"; then
+            install -m 0755 "$slirp_tmp" /usr/bin/slirp4netns
+            rm -f "$slirp_tmp"
+        else
+            rm -f "$slirp_tmp"
+            echo "Error: slirp4netns v$desired_slirp4netns_version ($arch) download or SHA-256 verification failed." && abort
+        fi
     fi
 
     if ! command -v nft &>/dev/null; then

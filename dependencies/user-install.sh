@@ -66,18 +66,20 @@ if [[ -n "$DNS_RESOLVER" ]] && [[ ! "$DNS_RESOLVER" =~ ^[A-Za-z0-9.:-]+$ ]]; the
 fi
 NAMESERVER_OVERRIDE=${DNS_RESOLVER:-8.8.8.8}
 
-# Configured URLs (fallback only if pre-installed binaries in $script_dir are missing)
+# Configured URLs (fallback only if pre-installed binaries in $script_dir are missing; ALL primary & fallback downloads are SHA-256 verified)
 DOCKER_AUTH_URL="https://auth.docker.io/token?service=registry.docker.io&scope=repository:"
 DOCKER_REGISTRY_URL="https://registry-1.docker.io/v2/"
 CRANE_TAR_URL="https://evrpanel.net/go-containerregistry_Linux_x86_64.tar.gz"
-CRANE_TAR_FALLBACK_URL="https://github.com/google/go-containerregistry/releases/latest/download/go-containerregistry_Linux_x86_64.tar.gz"
+CRANE_TAR_FALLBACK_URL="https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz"
 CRANE_TAR_SHA256="0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0"
 ACME_SH_URL="https://evrpanel.net/acme.sh"
-ACME_SH_FALLBACK_URL="https://raw.githubusercontent.com/acmesh-official/acme.sh/3.1.6/acme.sh"
 ACME_SH_SHA256="9024570bec8766dba2d9994683d2c4e687ca8bd6e7ad90f39d11d49584e7c49f"
+ACME_SH_FALLBACK_URL="https://raw.githubusercontent.com/acmesh-official/acme.sh/3.1.6/acme.sh"
+ACME_SH_FALLBACK_SHA256="c7d68b021cfd6380ea83a82962abde5b484779fee0b97d38681dfa1396bbc8d7"
 ACME_DNS_PLUGIN_URL="https://evrpanel.net/dns_evernode.sh"
-ACME_DNS_PLUGIN_FALLBACK_URL="https://gadget78.uk/dns_evernode.sh"
 ACME_DNS_PLUGIN_SHA256="f5d48d5c2c48b4abe780bb2da52af3c4f59a2ea5e5dae9d2d90369d6873bf5b1"
+ACME_DNS_PLUGIN_FALLBACK_URL="https://raw.githubusercontent.com/evrpanel/sashimono/pr442-best-of-both-v1/dependencies/dns_evernode.sh"
+ACME_DNS_PLUGIN_FALLBACK_SHA256="a2a8b0741097232b15a3c9d9829c6f52f75722a2beea099a22aa04ec0c7db58b"
 
 # Check if user already exists and nftables is available.
 [ "$(id -u "$user" 2>/dev/null || echo -1)" -ge 0 ] && echo "HAS_USER,INST_ERR" && exit 1
@@ -1248,11 +1250,11 @@ if [[ ! -f "$docker_bin/crane" ]]; then
     if curl -fsSL -m 60 "$CRANE_TAR_URL" -o "$crane_tmp" && echo "$CRANE_TAR_SHA256  $crane_tmp" | sha256sum -c - >/dev/null 2>&1; then
         tar xzf "$crane_tmp" -C "$docker_bin" crane && echo "downloaded & verified crane binary from evrpanel.net"
     else
-        echo "WARNING: evrpanel.net crane download/SHA256 check failed, falling back to upstream..."
-        if curl -fsSL -m 60 "$CRANE_TAR_FALLBACK_URL" -o "$crane_tmp" && tar xzf "$crane_tmp" -C "$docker_bin" crane; then
-            echo "downloaded crane binary from fallback URL"
+        echo "WARNING: evrpanel.net crane download/SHA256 check failed, falling back to pinned upstream v0.22.1..."
+        if curl -fsSL -m 60 "$CRANE_TAR_FALLBACK_URL" -o "$crane_tmp" && echo "$CRANE_TAR_SHA256  $crane_tmp" | sha256sum -c - >/dev/null 2>&1; then
+            tar xzf "$crane_tmp" -C "$docker_bin" crane && echo "downloaded & verified crane v0.22.1 binary from fallback URL"
         else
-            echo "WARNING: failed to obtain crane binary; will fall back to docker pull"
+            echo "WARNING: failed to obtain verified crane binary; will fall back to docker pull"
         fi
     fi
     rm -f "$crane_tmp"
@@ -1415,9 +1417,10 @@ if [[ "$TLS_TYPE" == "NPMplus" ]]; then
             acme_tmp=$(mktemp)
             if curl -fsSL -m 60 "$ACME_SH_URL" -o "$acme_tmp" && echo "$ACME_SH_SHA256  $acme_tmp" | sha256sum -c - >/dev/null 2>&1; then
                 install -m 0755 "$acme_tmp" "$script_dir/acme.sh" && echo "downloaded & verified acme.sh"
+            elif curl -fsSL -m 60 "$ACME_SH_FALLBACK_URL" -o "$acme_tmp" && echo "$ACME_SH_FALLBACK_SHA256  $acme_tmp" | sha256sum -c - >/dev/null 2>&1; then
+                install -m 0755 "$acme_tmp" "$script_dir/acme.sh" && echo "downloaded & verified acme.sh from pinned upstream fallback"
             else
-                echo "WARNING: primary acme.sh download/SHA256 check failed, falling back to pinned upstream..."
-                curl -fsSL -m 60 "$ACME_SH_FALLBACK_URL" -o "$acme_tmp" && install -m 0755 "$acme_tmp" "$script_dir/acme.sh"
+                echo "WARNING: acme.sh download/SHA256 verification failed from both primary and fallback URLs."
             fi
             rm -f "$acme_tmp"
         fi
@@ -1426,15 +1429,18 @@ if [[ "$TLS_TYPE" == "NPMplus" ]]; then
             dns_tmp=$(mktemp)
             if curl -fsSL -m 60 "$ACME_DNS_PLUGIN_URL" -o "$dns_tmp" && echo "$ACME_DNS_PLUGIN_SHA256  $dns_tmp" | sha256sum -c - >/dev/null 2>&1; then
                 install -m 0755 "$dns_tmp" "$script_dir/dns_evernode.sh" && echo "downloaded & verified dns_evernode.sh"
+            elif curl -fsSL -m 60 "$ACME_DNS_PLUGIN_FALLBACK_URL" -o "$dns_tmp" && echo "$ACME_DNS_PLUGIN_FALLBACK_SHA256  $dns_tmp" | sha256sum -c - >/dev/null 2>&1; then
+                install -m 0755 "$dns_tmp" "$script_dir/dns_evernode.sh" && echo "downloaded & verified dns_evernode.sh from GitHub fallback"
             else
-                echo "WARNING: primary dns_evernode.sh download/SHA256 check failed, falling back..."
-                curl -fsSL -m 60 "$ACME_DNS_PLUGIN_FALLBACK_URL" -o "$dns_tmp" && install -m 0755 "$dns_tmp" "$script_dir/dns_evernode.sh"
+                echo "WARNING: dns_evernode.sh download/SHA256 verification failed from both primary and fallback URLs."
             fi
             rm -f "$dns_tmp"
         fi
         mkdir -p /root/.acme.sh/dnsapi
-        cp "$script_dir/dns_evernode.sh" /root/.acme.sh/dns_evernode.sh
-        cp "$script_dir/dns_evernode.sh" /root/.acme.sh/dnsapi/dns_evernode.sh
+        if [[ -f "$script_dir/dns_evernode.sh" ]]; then
+            cp "$script_dir/dns_evernode.sh" /root/.acme.sh/dns_evernode.sh
+            cp "$script_dir/dns_evernode.sh" /root/.acme.sh/dnsapi/dns_evernode.sh
+        fi
     fi
 
     # Write per-instance root-only ssl.env (no NPM_TOKEN or host SSL private key exposed to tenant user)

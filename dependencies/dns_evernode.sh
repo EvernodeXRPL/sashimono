@@ -214,6 +214,23 @@ _evernode_challenge_ns() (
   return 1
 )
 
+# Extract a compact, single-line error reason from an API JSON/text response for SSL logs.
+_evernode_extract_err() (
+  _raw="$1"
+  [ -n "$_raw" ] || return 0
+  _msg=""
+  if command -v jq >/dev/null 2>&1; then
+    _msg=$(printf '%s' "$_raw" | jq -r 'if type == "object" then (.error // .message // empty | tostring) elif type == "string" then . else empty end' 2>/dev/null) || _msg=""
+  fi
+  if [ -z "$_msg" ]; then
+    _msg=$(printf '%s' "$_raw" | sed -n 's/.*"error"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+  fi
+  if [ -z "$_msg" ]; then
+    _msg="$_raw"
+  fi
+  printf '%s' "$_msg" | tr '\r\n' '  ' | cut -c 1-240
+)
+
 # Shared ADD/REMOVE workflow. Subshell isolates variables from acme.sh internals.
 _evernode_update() (
   _en_action="$1"
@@ -276,7 +293,12 @@ _evernode_update() (
       fi
     fi
     _debug "API response: $response"
-    _err "Failed $_en_action for $_en_full using $_en_api"
+    _en_err_detail=$(_evernode_extract_err "$response")
+    if [ -n "$_en_err_detail" ]; then
+      _err "Failed $_en_action for $_en_full using $_en_api — $_en_err_detail"
+    else
+      _err "Failed $_en_action for $_en_full using $_en_api (no response / connection error)"
+    fi
   done
   if [ "$_en_success" = true ]; then
     _info "overall success in $_en_action for $_en_full"

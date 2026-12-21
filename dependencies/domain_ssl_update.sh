@@ -17,11 +17,12 @@ source "${sashi_meta_dir}/ssl.env"
 script_dir="${script_dir:-/usr/bin/sashimono}"
 npm_resources="${npm_resources:-${sashi_meta_dir}/npm_resources}"
 
-display_domain="$custom_docker_domain"
+default_slot_domain="${EVERNODE_HOSTNAME%%.*}${instance_slot}.${EVERNODE_HOSTNAME#*.}"
+display_domain="${custom_docker_domain:-${fallback_assigned_domain:-}}"
 if [[ -z "$display_domain" && -n "$custom_docker_subdomain" ]]; then
     display_domain="${custom_docker_subdomain}.${EVERNODE_HOSTNAME#*.}"
 elif [[ -z "$display_domain" ]]; then
-    display_domain="${EVERNODE_HOSTNAME%%.*}-${instance_slot}.${EVERNODE_HOSTNAME#*.}"
+    display_domain="$default_slot_domain"
 fi
 echo "##########################################################" && echo "#" && echo "## script running version: $version at date: $(date) for domain: $display_domain" && echo
 
@@ -225,34 +226,135 @@ safe_extract_pem_zip() {
 }
 
 # ---------------------------------------------------------------------------
-# Helper: safe_install_tls_file SRC_FILE DST_NAME
+# Helper: safe_install_tls_file SRC_FILE DST_NAME [QUIET]
 # Installs a root-staged TLS file into the tenant's /contract/tls directory by
 # dropping privileges to $user for all directory/file operations, eliminating
 # root symlink TOCTOU races (the kernel enforces $user's DAC permissions).
+# Uses 0755 dir + atomic 0644 file write (matching /contract/env.vars) so all
+# container UIDs (root, node, nginx, www-data, hpuser) can read /contract/tls/*
+# while host /home/$user (0750 $user:$user) keeps other host users isolated.
 # ---------------------------------------------------------------------------
 safe_install_tls_file() {
     local src_file="$1"
     local dst_name="$2"
+    local quiet="${3:-}"
     local dst_dir="${user_dir}/${contract_dir}/tls"
     if [[ -L "$src_file" || ! -f "$src_file" ]]; then
         echo "Error: TLS source file missing or symlink: $src_file" >&2
         return 1
     fi
-    sudo -H -u "$user" mkdir -p "$dst_dir" || return 1
-    sudo -H -u "$user" rm -f "${dst_dir}/${dst_name}" || return 1
-    sudo -H -u "$user" sh -c 'umask 027; cat > "$1"' _ "${dst_dir}/${dst_name}" < "$src_file"
+    sudo -H -u "$user" sh -c 'umask 022; mkdir -p "$1" && chmod 0755 "$1"' _ "$dst_dir" || {
+        echo "Error: failed to prepare TLS directory ${dst_dir} as ${user}" >&2
+        return 1
+    }
+    if ! sudo -H -u "$user" sh -c '
+        umask 022
+        dst_dir="$1"
+        dst_name="$2"
+        tmp=$(mktemp "${dst_dir}/.${dst_name}.XXXXXX") || exit 1
+        if cat > "$tmp" && chmod 0644 "$tmp"; then
+            mv -fT "$tmp" "${dst_dir}/${dst_name}"
+        else
+            rm -f "$tmp"
+            exit 1
+        fi
+    ' _ "$dst_dir" "$dst_name" < "$src_file"; then
+        echo "Error: failed to install TLS file ${dst_dir}/${dst_name} as ${user}" >&2
+        return 1
+    fi
+    if [[ "$quiet" != "quiet" ]]; then
+        echo "installed cert into instance: /contract/tls/${dst_name} (mode 0644)"
+    fi
 }
 
-# 1st check for blacklisted domain, and fail if present.
+# Helper: safe_install_tls_dir SRC_DIR [STRIP_DIGITS]
+# Installs all regular *.pem files from SRC_DIR into ${user_dir}/${contract_dir}/tls
+# and returns non-zero if zero files were found or any installation failed.
+# Guarantees both cert.pem and fullchain.pem exist if either one was present.
+safe_install_tls_dir() {
+    local src_dir="$1"
+    local strip_digits="${2:-false}"
+    local installed=0
+    local pf dst_name
+    local saw_cert="" saw_fullchain=""
+    for pf in "${src_dir}/"*.pem; do
+        [[ ! -L "$pf" && -f "$pf" ]] || continue
+        dst_name=$(basename "$pf")
+        if [[ "$strip_digits" == "true" ]]; then
+            dst_name=$(printf '%s' "$dst_name" | sed 's/[0-9]*//g')
+        fi
+        safe_install_tls_file "$pf" "$dst_name" || return 1
+        [[ "$dst_name" == "cert.pem" ]] && saw_cert="$pf"
+        [[ "$dst_name" == "fullchain.pem" ]] && saw_fullchain="$pf"
+        installed=$((installed + 1))
+    done
+    if [[ -n "$saw_fullchain" && -z "$saw_cert" ]]; then
+        safe_install_tls_file "$saw_fullchain" "cert.pem" || return 1
+    elif [[ -n "$saw_cert" && -z "$saw_fullchain" ]]; then
+        safe_install_tls_file "$saw_cert" "fullchain.pem" || return 1
+    fi
+    (( installed > 0 ))
+}
+
+# Mask local/private forward host IPs in tenant-facing logs:
+# - Matches this VM or another Evernode VM on the same NPMplus -> <evernode1>
+# - Otherwise masks middle IPv4/IPv6 octets inline -> 192.*.*.95 / fd00:****:95
+mask_fwd_host() {
+    local ip="${1:-}" lbl="" base="${EVERNODE_HOSTNAME#*.}" pfx="${EVERNODE_HOSTNAME%%.*}"
+    if [[ -n "$ip" && "$ip" == "${fwd_host:-}" && -n "${EVERNODE_HOSTNAME:-}" ]]; then
+        printf '<%s>' "${EVERNODE_HOSTNAME%%.*}"; return
+    fi
+    if [[ -n "$ip" && -n "$base" && -n "${NPM_PROXYHOSTS_LIST:-}" ]]; then
+        pfx="${pfx,,}"; pfx="${pfx%%[0-9]*}"
+        lbl=$(jq -r --arg ip "$ip" --arg b ".${base,,}" --arg pfx "$pfx" '
+            [ .[] | select(.forward_host == $ip and ((.forward_port | tostring) | test("^(80|443|3000)$")))
+              | .domain_names[]? | ascii_downcase
+              | select(endswith($b)) | sub($b + "$"; "")
+              | select(test("^[a-z0-9-]+$") and . != "www")
+            ] | sort_by([(if ($pfx != "" and startswith($pfx)) then 0 else 1 end), length]) | first // ""' <<< "$NPM_PROXYHOSTS_LIST" 2>/dev/null || true)
+        [[ -n "$lbl" ]] && { printf '<%s>' "$lbl"; return; }
+    fi
+    if [[ "$ip" =~ ^([0-9]+)\.[0-9]+\.[0-9]+\.([0-9]+)$ ]]; then
+        printf '%s.*.*.%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    elif [[ "$ip" == *:* ]]; then
+        printf '%s:****:%s' "${ip%%:*}" "${ip##*:}"
+    else
+        printf '%s' "${ip:-unknown}"
+    fi
+}
+
+# 1st check for blacklisted domain (--domain-- or --subdomain--) and host-label subdomain hijacks.
+blacklist_domains=$(jq -r '.proxy.blacklist[]? | select(. != null and . != "")' "$MBXRPL_CONFIG" 2>/dev/null || true)
+force_sync_domain="false"
 if [[ -n "$custom_docker_domain" ]]; then
-    blacklist_domains=$(jq -r '.proxy.blacklist[] | select( . != null )' "$MBXRPL_CONFIG" 2>/dev/null || true)
+    custom_docker_domain="${custom_docker_domain,,}"
     for blacklist_domain_check in $blacklist_domains; do
-        if [[ "$custom_docker_domain" == *"$blacklist_domain_check"* ]]; then
+        if [[ "$custom_docker_domain" == *"${blacklist_domain_check,,}"* ]]; then
             echo "blacklisted domain used in domain request :$blacklist_domain_check NOT adding domain!."
             tls_type="failed"
             break
         fi
     done
+elif [[ -n "$custom_docker_subdomain" ]]; then
+    custom_docker_subdomain="${custom_docker_subdomain,,}"
+    host_label_lc="${EVERNODE_HOSTNAME%%.*}"
+    host_label_lc="${host_label_lc,,}"
+    sub_fqdn_lc="${custom_docker_subdomain}.${EVERNODE_HOSTNAME#*.}"
+    sub_fqdn_lc="${sub_fqdn_lc,,}"
+    if [[ -n "$host_label_lc" && "$custom_docker_subdomain" == *"$host_label_lc"* ]]; then
+        echo "reserved/host subdomain '$custom_docker_subdomain' rejected; using default route: $default_slot_domain"
+        custom_docker_subdomain=""
+        force_sync_domain="true"
+    else
+        for blacklist_domain_check in $blacklist_domains; do
+            if [[ "$sub_fqdn_lc" == *"${blacklist_domain_check,,}"* ]]; then
+                echo "blacklisted subdomain '$custom_docker_subdomain' ($blacklist_domain_check); using default route: $default_slot_domain"
+                custom_docker_subdomain=""
+                force_sync_domain="true"
+                break
+            fi
+        done
+    fi
 fi
 
 # 2nd check if domain has authorization to be used in this instance.
@@ -282,48 +384,101 @@ if [[ "$tls_type" == "NPMplus" ]]; then
   NPM_CERT_UPDATE="false"
   NPM_CERT_ID_NUM=0
   NPM_SSL_FORCED=0
+  NPM_DOMAIN_CONFLICT="false"
 
+  npm_url_safe="$NPM_URL"
+  [[ "$npm_url_safe" =~ ^(.*://)([0-9]+)\.[0-9]+\.[0-9]+\.([0-9]+)(.*)$ ]] && npm_url_safe="${BASH_REMATCH[1]}${BASH_REMATCH[2]}.*.*.${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
   if [[ -z "$NPM_URL" || -z "$NPM_TOKEN" ]]; then
-    echo "NPMplus URL or Token not set... url=\"$NPM_URL\" token=(empty)"
+    echo "NPMplus URL or Token not set... url=\"$npm_url_safe\" token=(empty)"
   else
     NPM_CHECK_EMAIL_RESPONSE=$(npm_api GET "/api/users/me" "" 10 2>/dev/null | jq -r '.email // "no user response"' || echo "no json output")
     if ! [[ $NPM_CHECK_EMAIL_RESPONSE =~ .+@.+ ]]; then
-         echo "NPMplus URL incorrect... url=\"$NPM_URL\" url_response=\"$NPM_CHECK_EMAIL_RESPONSE\""
+         echo "NPMplus URL incorrect... url=\"$npm_url_safe\" url_response=\"$NPM_CHECK_EMAIL_RESPONSE\""
     else
-        default_slot_domain="${EVERNODE_HOSTNAME%%.*}-${instance_slot}.${EVERNODE_HOSTNAME#*.}"
-        if [[ -n "$custom_docker_subdomain" ]]; then
-            custom_docker_domain="$custom_docker_subdomain.${EVERNODE_HOSTNAME#*.}"
-            echo "subdomain request detected, assigning domain as $custom_docker_domain"
-        fi
+        is_subdomain_route="false"
         if [[ -z "$custom_docker_domain" ]]; then
-            custom_docker_domain="$default_slot_domain"
-            custom_docker_subdomain="${custom_docker_domain%%.*}"
-            echo "no custom domain settings found, setting up a default route of, $custom_docker_domain"
-        fi
-
-        # Fetch existing NPMplus proxy hosts up front so we NEVER overwrite an existing domain/subdomain
-        # (which may belong to another instance or another Evernode VM on the network).
-        NPM_PROXYHOSTS_LIST=$(npm_api GET "/api/nginx/proxy-hosts" || { echo "something went wrong getting NPM list of proxy hosts" >&2; echo "[]"; })
-        if ! echo "$NPM_PROXYHOSTS_LIST" | jq -e 'type == "array"' >/dev/null 2>&1; then
-            echo "ERROR: failed to retrieve valid proxy-hosts array from NPMplus ($NPM_URL): ${NPM_PROXYHOSTS_LIST:0:200}"
-            NPM_PROXYHOSTS_LIST="[]"
-        fi
-        NPM_PROXYHOSTS_ID=$(echo "$NPM_PROXYHOSTS_LIST" | jq -r --arg d "$custom_docker_domain" '.[] | select(.domain_names[]? == $d) | .id' | head -n1 || echo "")
-        if [[ -n "$NPM_PROXYHOSTS_ID" ]]; then
-            if [[ -f "$npm_resources" ]] && grep -qx "proxy-hosts ${NPM_PROXYHOSTS_ID}" "$npm_resources" 2>/dev/null; then
-                echo "proxy host for $custom_docker_domain (ID=$NPM_PROXYHOSTS_ID) is already owned by this instance."
-            elif [[ -n "$custom_docker_subdomain" && "$custom_docker_domain" != "$default_slot_domain" ]]; then
-                echo "proxy host already exists on NPMplus for $custom_docker_domain (ID=$NPM_PROXYHOSTS_ID);"
-                echo "subdomain $custom_docker_domain unavailable; falling back to default slot route: $default_slot_domain"
+            is_subdomain_route="true"
+            if [[ -n "${fallback_assigned_domain:-}" ]]; then
+                custom_docker_domain="$fallback_assigned_domain"
+                custom_docker_subdomain="${custom_docker_domain%%.*}"
+                echo "using previously assigned fallback route: $custom_docker_domain"
+            elif [[ -n "$custom_docker_subdomain" ]]; then
+                custom_docker_domain="${custom_docker_subdomain}.${EVERNODE_HOSTNAME#*.}"
+                echo "subdomain request detected, assigning domain as $custom_docker_domain"
+            else
                 custom_docker_domain="$default_slot_domain"
                 custom_docker_subdomain="${custom_docker_domain%%.*}"
-                NPM_PROXYHOSTS_ID=$(echo "$NPM_PROXYHOSTS_LIST" | jq -r --arg d "$custom_docker_domain" '.[] | select(.domain_names[]? == $d) | .id' | head -n1 || echo "")
-                if [[ -f "${sashi_meta_dir}/env.vars" ]]; then
-                    sed -i "s|^CUSTOM_DOMAIN_ADDRESS=.*|CUSTOM_DOMAIN_ADDRESS=${custom_docker_domain}|" "${sashi_meta_dir}/env.vars" 2>/dev/null || true
-                    [[ -x "${sashi_meta_dir}/env_vars_update.sh" ]] && /bin/bash "${sashi_meta_dir}/env_vars_update.sh" || true
+                echo "no custom domain settings found, setting up a default route of, $custom_docker_domain"
+            fi
+        fi
+
+        # Fetch existing NPMplus proxy hosts up front so we NEVER overwrite another VM/instance's domain/subdomain.
+        fwd_host="$(hostname -I | xargs | cut -d' ' -f1)"
+        base_dom="${custom_docker_domain#www.}"
+        NPM_PROXYHOSTS_LIST=$(npm_api GET "/api/nginx/proxy-hosts" || { echo "something went wrong getting NPM list of proxy hosts" >&2; echo "[]"; })
+        if ! echo "$NPM_PROXYHOSTS_LIST" | jq -e 'type == "array"' >/dev/null 2>&1; then
+            echo "ERROR: failed to retrieve valid proxy-hosts array from NPMplus ($npm_url_safe): ${NPM_PROXYHOSTS_LIST:0:200}"
+            NPM_PROXYHOSTS_LIST="[]"
+        fi
+        NPM_PROXYHOSTS_ID=$(echo "$NPM_PROXYHOSTS_LIST" | jq -r --arg d "$custom_docker_domain" --arg b "$base_dom" '.[] | select(any(.domain_names[]?; (. | ascii_downcase) == ($d | ascii_downcase) or (. | ascii_downcase) == ($b | ascii_downcase) or (. | ascii_downcase) == ("www." + ($b | ascii_downcase)))) | .id' | head -n1 || echo "")
+        if [[ -n "$NPM_PROXYHOSTS_ID" ]]; then
+            existing_fwd_host=$(echo "$NPM_PROXYHOSTS_LIST" | jq -r --argjson id "$NPM_PROXYHOSTS_ID" '.[] | select(.id == $id) | .forward_host // ""' | head -n1 || echo "")
+            existing_fwd_port=$(echo "$NPM_PROXYHOSTS_LIST" | jq -r --argjson id "$NPM_PROXYHOSTS_ID" '.[] | select(.id == $id) | (.forward_port // "") | tostring' | head -n1 || echo "")
+            if [[ "$existing_fwd_host" == "$fwd_host" && "$existing_fwd_port" == "${web_port:-80}" ]]; then
+                echo "proxy host for $custom_docker_domain (ID=$NPM_PROXYHOSTS_ID -> $(mask_fwd_host "$existing_fwd_host"):${existing_fwd_port}) matches this instance."
+            elif [[ "$is_subdomain_route" == "true" ]]; then
+                echo "proxy host already exists on NPMplus for $custom_docker_domain (ID=$NPM_PROXYHOSTS_ID -> $(mask_fwd_host "$existing_fwd_host"):${existing_fwd_port}); selecting a fallback route..."
+                fallback_found=""
+                fallback_found_id=""
+                fallback_candidates=("$default_slot_domain")
+                [[ "${user_port:-}" =~ ^[0-9]+$ ]] && fallback_candidates+=("${EVERNODE_HOSTNAME%%.*}${user_port}.${EVERNODE_HOSTNAME#*.}")
+                for fb_n in 2 3 4 5 6 7 8 9; do
+                    fallback_candidates+=("${EVERNODE_HOSTNAME%%.*}${instance_slot}-${fb_n}.${EVERNODE_HOSTNAME#*.}")
+                done
+                for cand in "${fallback_candidates[@]}"; do
+                    [[ "$cand" == "$custom_docker_domain" ]] && continue
+                    cand_base="${cand#www.}"
+                    cand_id=$(echo "$NPM_PROXYHOSTS_LIST" | jq -r --arg d "$cand" --arg b "$cand_base" '.[] | select(any(.domain_names[]?; (. | ascii_downcase) == ($d | ascii_downcase) or (. | ascii_downcase) == ($b | ascii_downcase) or (. | ascii_downcase) == ("www." + ($b | ascii_downcase)))) | .id' | head -n1 || echo "")
+                    if [[ -z "$cand_id" ]]; then
+                        fallback_found="$cand"; fallback_found_id=""; break
+                    fi
+                    c_host=$(echo "$NPM_PROXYHOSTS_LIST" | jq -r --argjson id "$cand_id" '.[] | select(.id == $id) | .forward_host // ""' | head -n1 || echo "")
+                    c_port=$(echo "$NPM_PROXYHOSTS_LIST" | jq -r --argjson id "$cand_id" '.[] | select(.id == $id) | (.forward_port // "") | tostring' | head -n1 || echo "")
+                    if [[ "$c_host" == "$fwd_host" && "$c_port" == "${web_port:-80}" ]]; then
+                        fallback_found="$cand"; fallback_found_id="$cand_id"; break
+                    fi
+                done
+                if [[ -n "$fallback_found" ]]; then
+                    echo "assigned fallback route: $fallback_found"
+                    custom_docker_domain="$fallback_found"
+                    custom_docker_subdomain="${custom_docker_domain%%.*}"
+                    base_dom="${custom_docker_domain#www.}"
+                    NPM_PROXYHOSTS_ID="$fallback_found_id"
+                    force_sync_domain="true"
+                else
+                    echo "ERROR: no empty fallback route available on NPMplus; refusing to overwrite or advertise $custom_docker_domain."
+                    NPM_DOMAIN_CONFLICT="true"
+                    if [[ -f "${sashi_meta_dir}/env.vars" ]]; then
+                        sed -i "s|^CUSTOM_DOMAIN_ADDRESS=.*|CUSTOM_DOMAIN_ADDRESS=unavailable.domain.conflict|" "${sashi_meta_dir}/env.vars" 2>/dev/null || true
+                        [[ -x "${sashi_meta_dir}/env_vars_update.sh" ]] && /bin/bash "${sashi_meta_dir}/env_vars_update.sh" || true
+                    fi
                 fi
             fi
         fi
+        if [[ "$force_sync_domain" == "true" && "$NPM_DOMAIN_CONFLICT" != "true" ]]; then
+            if [[ -f "${sashi_meta_dir}/env.vars" ]]; then
+                sed -i "s|^CUSTOM_DOMAIN_ADDRESS=.*|CUSTOM_DOMAIN_ADDRESS=${custom_docker_domain}|" "${sashi_meta_dir}/env.vars" 2>/dev/null || true
+                [[ -x "${sashi_meta_dir}/env_vars_update.sh" ]] && /bin/bash "${sashi_meta_dir}/env_vars_update.sh" || true
+            fi
+            if [[ -f "${sashi_meta_dir}/ssl.env" ]]; then
+                ssl_tmp=$(mktemp "${sashi_meta_dir}/.ssl.env.XXXXXX" 2>/dev/null || echo "")
+                if [[ -n "$ssl_tmp" ]]; then
+                    { grep -v '^fallback_assigned_domain=' "${sashi_meta_dir}/ssl.env" 2>/dev/null || true; printf 'fallback_assigned_domain=%q\n' "$custom_docker_domain"; } > "$ssl_tmp" && chmod 0600 "$ssl_tmp" && mv -fT "$ssl_tmp" "${sashi_meta_dir}/ssl.env" || rm -f "$ssl_tmp"
+                fi
+            fi
+        fi
+
+      if [[ "$NPM_DOMAIN_CONFLICT" != "true" ]]; then
 
         # Root-owned staging dir for SSL downloads/decrypts (prevents container symlink races)
         TLS_STAGE_DIR="${sashi_meta_dir}/tls_stage"
@@ -333,14 +488,28 @@ if [[ "$tls_type" == "NPMplus" ]]; then
         # Do we need SSL files?
         if [[ "$custom_docker_domain_ssl" == "true" ]]; then
             echo "checking for local domain TLS files... "
-            # FIRST check NPM+
+            # FIRST check NPM+ (match both domain_names AND nice_name case-insensitively so custom "other" certs always match)
             NPM_CERT_EMAIL=$(jq -r '.host.emailAddress | select( . != null )' "$MBXRPL_CONFIG")
             NPM_CERT_LIST=$(npm_api GET "/api/nginx/certificates" 2>/dev/null || echo "")
-            NPM_CERT_JSON=$(echo "$NPM_CERT_LIST" | jq -r --arg d "$custom_docker_domain" '[ .[] | select(any(.domain_names[]?; . == $d)) ] | if length == 0 then "" else (sort_by(.expires_on) | last | .) end' || echo "")
+            if ! echo "$NPM_CERT_LIST" | jq -e 'type == "array"' >/dev/null 2>&1; then
+                NPM_CERT_LIST="[]"
+            fi
+            NPM_CERT_JSON=$(echo "$NPM_CERT_LIST" | jq -r --arg d "$custom_docker_domain" --arg b "$base_dom" '
+                [ .[] | select(
+                    any(.domain_names[]?; (. | ascii_downcase) == ($d | ascii_downcase) or (. | ascii_downcase) == ($b | ascii_downcase))
+                    or ((.nice_name // "" | ascii_downcase) == ($d | ascii_downcase))
+                    or ((.nice_name // "" | ascii_downcase) == ($b | ascii_downcase))
+                ) ] | if length == 0 then "" else (sort_by(.expires_on // "") | last | .) end
+            ' || echo "")
 
             # Check for wildcard domain too (mainly needed for subdomain/defaulted domain)
             if [[ -z "$NPM_CERT_JSON" ]]; then
-                NPM_CERT_JSON=$(echo "$NPM_CERT_LIST" | jq -r --arg d "*.${custom_docker_domain#*.}" '[ .[] | select(any(.domain_names[]?; . == $d)) ] | if length == 0 then "" else (sort_by(.expires_on) | last | .) end' || echo "")
+                NPM_CERT_JSON=$(echo "$NPM_CERT_LIST" | jq -r --arg d "*.${custom_docker_domain#*.}" '
+                    [ .[] | select(
+                        any(.domain_names[]?; (. | ascii_downcase) == ($d | ascii_downcase))
+                        or ((.nice_name // "" | ascii_downcase) == ($d | ascii_downcase))
+                    ) ] | if length == 0 then "" else (sort_by(.expires_on // "") | last | .) end
+                ' || echo "")
                 if [ -n "$NPM_CERT_JSON" ]; then
                     NPM_CERT_ID_WILD="true"
                 fi
@@ -357,6 +526,9 @@ if [[ "$tls_type" == "NPMplus" ]]; then
                 fi
 
                 NPM_CERT_EXPIRE=$(echo "$NPM_CERT_JSON" | jq -r '.expires_on // empty')
+                if [[ -z "$NPM_CERT_EXPIRE" && -n "${NPM_CERT_META_CERT:-}" ]]; then
+                    NPM_CERT_EXPIRE=$(printf '%s\n' "$NPM_CERT_META_CERT" | openssl x509 -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || echo "")
+                fi
                 if [[ -n "$NPM_CERT_EXPIRE" ]]; then
                     NPM_CERT_EXPIRE_epoch=$(date -d "$NPM_CERT_EXPIRE" +%s 2>/dev/null || echo 0)
                     inthree_days_epoch=$(date -d "$(date -d "+3 days" +%Y-%m-%d)" +%s)
@@ -503,27 +675,32 @@ if [[ "$tls_type" == "NPMplus" ]]; then
                                                 echo "now unzipping..."
 
                                                 rm -rf "${TLS_STAGE_DIR}/unzipped"
-                                                if safe_extract_pem_zip "$DECRYPTED_TLS_ZIP" "${TLS_STAGE_DIR}/unzipped"; then
-                                                    for pf in "${TLS_STAGE_DIR}/unzipped/"*.pem; do
-                                                        [[ ! -L "$pf" && -f "$pf" ]] && safe_install_tls_file "$pf" "$(basename "$pf")"
-                                                    done
-                                                    if [ "$NPM_CERT_UPDATE" == "false" ]; then
+                                                if safe_extract_pem_zip "$DECRYPTED_TLS_ZIP" "${TLS_STAGE_DIR}/unzipped" && safe_install_tls_dir "${TLS_STAGE_DIR}/unzipped"; then
+                                                    peer_cert_file="${TLS_STAGE_DIR}/unzipped/fullchain.pem"
+                                                    [[ -f "$peer_cert_file" ]] || peer_cert_file="${TLS_STAGE_DIR}/unzipped/cert.pem"
+                                                    peer_cert_created="false"
+                                                    if [[ "$NPM_CERT_UPDATE" == "true" && "${NPM_CERT_PROVIDER:-}" == "other" && -n "$NPM_CERT_ID" && "$NPM_CERT_ID" != "null" ]]; then
+                                                        echo "obtained new certificate, for domain $custom_docker_domain, updating existing NPM+ ID $NPM_CERT_ID, now uploading to NPM+ for future..."
+                                                    else
                                                         NPM_CERT_PAYLOAD=$(jq -n --arg d "$custom_docker_domain" '{provider:"other",nice_name:$d}')
                                                         NPM_CERT_ADD=$(npm_api POST "/api/nginx/certificates" "$NPM_CERT_PAYLOAD") &&
-                                                        NPM_CERT_ID=$(jq -r '.id' <<< "$NPM_CERT_ADD") &&
+                                                        NPM_CERT_ID=$(jq -r '.id // empty' <<< "$NPM_CERT_ADD") &&
+                                                        [[ -n "$NPM_CERT_ID" && "$NPM_CERT_ID" != "null" ]] &&
+                                                        peer_cert_created="true" &&
                                                         echo "obtained new certificate, for domain $custom_docker_domain, ID is $NPM_CERT_ID, now uploading to NPM+..."
-                                                    else
-                                                        echo "obtained new certificate, for domain $custom_docker_domain, updating existing NPM+ ID $NPM_CERT_ID, now uploading to NPM+ for future..."
                                                     fi &&
-                                                    NPM_CERT_UPLOAD=$(npm_upload_cert "$NPM_CERT_ID" "${TLS_STAGE_DIR}/unzipped/cert.pem" "${TLS_STAGE_DIR}/unzipped/privkey.pem") &&
+                                                    NPM_CERT_UPLOAD=$(npm_upload_cert "$NPM_CERT_ID" "$peer_cert_file" "${TLS_STAGE_DIR}/unzipped/privkey.pem") &&
+                                                    jq -e '.error == null and (.id != null or .nice_name != null or .certificate != null)' <<< "$NPM_CERT_UPLOAD" >/dev/null 2>&1 &&
                                                     NPM_CERT_ID_NUM="$NPM_CERT_ID" &&
                                                     NPM_SSL_FORCED=1 &&
                                                     NPM_CERT_UPDATE="false" &&
                                                     echo "sleeping for 5 seconds to allow NPM+ processing time" && sleep 5 && break 4 \
                                                         || {
-                                                            echo "failed to fetch, add certificate ID, or upload file to local NPM. debug_ADD:$NPM_CERT_ADD debug_ID:$NPM_CERT_ID debug_UPLOAD:$NPM_CERT_UPLOAD"
-                                                            echo "flushing any entries from NPMplus for domain $custom_docker_domain..."
-                                                            npm_api DELETE "/api/nginx/certificates/$NPM_CERT_ID" || true
+                                                            echo "failed to fetch, add certificate ID, or upload file to local NPM. debug_ADD:${NPM_CERT_ADD:-} debug_ID:${NPM_CERT_ID:-} debug_UPLOAD:${NPM_CERT_UPLOAD:-}"
+                                                            if [[ "$peer_cert_created" == "true" && -n "$NPM_CERT_ID" && "$NPM_CERT_ID" != "null" ]]; then
+                                                                echo "flushing newly created broken entry ID=$NPM_CERT_ID from NPMplus..."
+                                                                npm_api DELETE "/api/nginx/certificates/$NPM_CERT_ID" >/dev/null 2>&1 || true
+                                                            fi
                                                             NPM_CERT_ID=""
                                                         }
                                                 fi
@@ -548,37 +725,87 @@ if [[ "$tls_type" == "NPMplus" ]]; then
                 if [[ -z "$NPM_CERT_ID" || "$NPM_CERT_ID" == "null" || "$NPM_CERT_UPDATE" == "true" ]] && [[ -z "$custom_docker_subdomain" ]] && [[ "$custom_docker_domain_dns" == "dns" ]]; then
                     echo "not found on other authorized evernodes, will use acme.sh DNS-01 challenge and evernodes DNS API to obtain SSL files..."
                     mkdir -p "${TLS_STAGE_DIR}/acme"
-                    EVERNODE_DNS_RESOLVER="$NAMESERVER_OVERRIDE" "$script_dir/acme.sh" --home /root/.acme.sh --issue \
-                        --server letsencrypt \
-                        --dns dns_evernode \
-                        --domain "$custom_docker_domain" --force \
-                        --accountemail "$NPM_CERT_EMAIL" \
-                        --nocron \
-                        --noprofile \
-                        --useragent "evernode-domain-system" \
-                        --cert-file "${TLS_STAGE_DIR}/acme/cert.pem" \
-                        --key-file "${TLS_STAGE_DIR}/acme/privkey.pem" \
-                        --ca-file "${TLS_STAGE_DIR}/acme/chain.pem" \
-                        --fullchain-file "${TLS_STAGE_DIR}/acme/fullchain.pem" \
-                        && for pf in "${TLS_STAGE_DIR}/acme/"*.pem; do [[ -f "$pf" ]] && safe_install_tls_file "$pf" "$(basename "$pf")"; done \
-                        && if [ "$NPM_CERT_UPDATE" == "false" ]; then
-                            NPM_CERT_PAYLOAD=$(jq -n --arg d "$custom_docker_domain" '{provider:"other",nice_name:$d}')
-                            NPM_CERT_ADD=$(npm_api POST "/api/nginx/certificates" "$NPM_CERT_PAYLOAD") \
-                            && NPM_CERT_ID=$(jq -r '.id' <<< "$NPM_CERT_ADD") \
-                            && echo "created new certificate, and entry for host domain $custom_docker_domain, ID is $NPM_CERT_ID, now uploading to NPM+..."
+                    # NPMplus disables P-256 (ecdsa_secp256r1_sha256) by default (certbot.ini uses secp384r1).
+                    # Issue ec-384 keys and drop any legacy cached prime256v1 key so acme.sh generates secp384r1 cleanly.
+                    acme_cached_key="/root/.acme.sh/${custom_docker_domain}_ecc/${custom_docker_domain}.key"
+                    if [[ -f "$acme_cached_key" ]] && openssl pkey -in "$acme_cached_key" -text -noout 2>/dev/null | grep -qi "prime256v1"; then
+                        rm -f "$acme_cached_key" "/root/.acme.sh/${custom_docker_domain}_ecc/${custom_docker_domain}.csr"
+                    fi
+                    ssl_debug="${SSL_DEBUG:-$(jq -r '(.proxy.ssl_debug // false) | tostring | ascii_downcase' "$MBXRPL_CONFIG" 2>/dev/null || echo false)}"
+                    acme_rc=0
+                    if [[ "$ssl_debug" == "true" ]]; then
+                        EVERNODE_DNS_RESOLVER="$NAMESERVER_OVERRIDE" "$script_dir/acme.sh" --home /root/.acme.sh --issue \
+                            --server letsencrypt \
+                            --dns dns_evernode \
+                            --keylength ec-384 \
+                            --domain "$custom_docker_domain" --force \
+                            --accountemail "$NPM_CERT_EMAIL" \
+                            --nocron \
+                            --noprofile \
+                            --useragent "evernode-domain-system" \
+                            --cert-file "${TLS_STAGE_DIR}/acme/cert.pem" \
+                            --key-file "${TLS_STAGE_DIR}/acme/privkey.pem" \
+                            --ca-file "${TLS_STAGE_DIR}/acme/chain.pem" \
+                            --fullchain-file "${TLS_STAGE_DIR}/acme/fullchain.pem" 2>&1 || acme_rc=$?
+                    else
+                        # Stream all DNS-01 / dns_evernode / verification progress live, stripping only the raw PEM
+                        # cert dump, internal /root/.acme.sh paths, tls_stage paths, and ARI window noise.
+                        EVERNODE_DNS_RESOLVER="$NAMESERVER_OVERRIDE" "$script_dir/acme.sh" --home /root/.acme.sh --issue \
+                            --server letsencrypt \
+                            --dns dns_evernode \
+                            --keylength ec-384 \
+                            --domain "$custom_docker_domain" --force \
+                            --accountemail "$NPM_CERT_EMAIL" \
+                            --nocron \
+                            --noprofile \
+                            --useragent "evernode-domain-system" \
+                            --cert-file "${TLS_STAGE_DIR}/acme/cert.pem" \
+                            --key-file "${TLS_STAGE_DIR}/acme/privkey.pem" \
+                            --ca-file "${TLS_STAGE_DIR}/acme/chain.pem" \
+                            --fullchain-file "${TLS_STAGE_DIR}/acme/fullchain.pem" 2>&1 \
+                            | awk '
+                                /-----BEGIN CERTIFICATE-----/ { in_pem=1; next }
+                                /-----END CERTIFICATE-----/ { in_pem=0; next }
+                                in_pem { next }
+                                /Your cert is in:|Your cert key is in:|The intermediate CA cert is in:|And the full-chain cert is in:/ { next }
+                                /ARI suggestedWindow:|Next renewal time picked from ARI window:/ { next }
+                                /Installing (cert|CA|key|full chain) to: .*tls_stage\// { next }
+                                { print; fflush() }
+                            '
+                        acme_rc=${PIPESTATUS[0]}
+                    fi
+                    if [[ "$acme_rc" -eq 0 ]]; then
+                        echo "certs downloaded to host ok"
+                        acme_cert_created="false"
+                        if safe_install_tls_dir "${TLS_STAGE_DIR}/acme" \
+                            && if [[ "$NPM_CERT_UPDATE" == "true" && "${NPM_CERT_PROVIDER:-}" == "other" && -n "$NPM_CERT_ID" && "$NPM_CERT_ID" != "null" ]]; then
+                                echo "updated certificate for host domain $custom_docker_domain, with ID of $NPM_CERT_ID on NPMplus"
+                            else
+                                NPM_CERT_PAYLOAD=$(jq -n --arg d "$custom_docker_domain" '{provider:"other",nice_name:$d}')
+                                NPM_CERT_ADD=$(npm_api POST "/api/nginx/certificates" "$NPM_CERT_PAYLOAD") \
+                                && NPM_CERT_ID=$(jq -r '.id // empty' <<< "$NPM_CERT_ADD") \
+                                && [[ -n "$NPM_CERT_ID" && "$NPM_CERT_ID" != "null" ]] \
+                                && acme_cert_created="true" \
+                                && echo "created new certificate for host domain $custom_docker_domain, with ID of $NPM_CERT_ID on NPMplus"
+                            fi \
+                            && NPM_CERT_UPLOAD=$(npm_upload_cert "$NPM_CERT_ID" "${TLS_STAGE_DIR}/acme/fullchain.pem" "${TLS_STAGE_DIR}/acme/privkey.pem") \
+                            && jq -e '.error == null and (.id != null or .nice_name != null or .certificate != null)' <<< "$NPM_CERT_UPLOAD" >/dev/null 2>&1 \
+                            && echo "now uploaded to NPM+" \
+                            && NPM_CERT_ID_NUM="$NPM_CERT_ID" \
+                            && NPM_SSL_FORCED=1 \
+                            && NPM_CERT_UPDATE="false"; then
+                            :
                         else
-                            echo "created new certificate, for host domain $custom_docker_domain, updating existing NPM+ ID $NPM_CERT_ID, now uploading..."
-                        fi \
-                        && NPM_CERT_UPLOAD=$(npm_upload_cert "$NPM_CERT_ID" "${TLS_STAGE_DIR}/acme/fullchain.pem" "${TLS_STAGE_DIR}/acme/privkey.pem") \
-                        && NPM_CERT_ID_NUM="$NPM_CERT_ID" \
-                        && NPM_SSL_FORCED=1 \
-                        && NPM_CERT_UPDATE="false" \
-                            || {
-                                echo "failed to create, add certificate ID, or upload file. debug_ADD:$NPM_CERT_ADD debug_ID:$NPM_CERT_ID debug_UPLOAD:$NPM_CERT_UPLOAD"
-                                echo "flushing any entries from NPMplus for domain $custom_docker_domain..."
-                                npm_api DELETE "/api/nginx/certificates/$NPM_CERT_ID" || true
-                                NPM_CERT_ID=""
-                            }
+                            echo "failed to create, add certificate ID, or upload file. debug_ADD:${NPM_CERT_ADD:-} debug_ID:${NPM_CERT_ID:-} debug_UPLOAD:${NPM_CERT_UPLOAD:-}"
+                            if [[ "$acme_cert_created" == "true" && -n "$NPM_CERT_ID" && "$NPM_CERT_ID" != "null" ]]; then
+                                echo "flushing newly created broken entry ID=$NPM_CERT_ID from NPMplus..."
+                                npm_api DELETE "/api/nginx/certificates/$NPM_CERT_ID" >/dev/null 2>&1 || true
+                            fi
+                            NPM_CERT_ID=""
+                        fi
+                    else
+                        echo "acme.sh DNS-01 challenge failed for $custom_docker_domain (exit code: $acme_rc)."
+                    fi
                 fi
 
                 # FOURTH fallback to HTTP-01 method via NPMplus
@@ -604,13 +831,9 @@ if [[ "$tls_type" == "NPMplus" ]]; then
                         if {
                             npm_download_cert "$NPM_CERT_ID" "${TLS_STAGE_DIR}/tls_files.zip" &&
                             safe_extract_pem_zip "${TLS_STAGE_DIR}/tls_files.zip" "${TLS_STAGE_DIR}/http01" &&
-                            echo "downloaded certificate ID $NPM_CERT_ID for evernode"
+                            echo "downloaded certificate ID $NPM_CERT_ID for evernode" &&
+                            safe_install_tls_dir "${TLS_STAGE_DIR}/http01" "true"
                         }; then
-                            for tls_file in "${TLS_STAGE_DIR}/http01/"*.pem; do
-                                [[ -f "$tls_file" ]] || continue
-                                tls_newname=$(basename "$tls_file" | sed 's/[0-9]*//g')
-                                safe_install_tls_file "$tls_file" "$tls_newname"
-                            done
                             NPM_CERT_ID_NUM="$NPM_CERT_ID"
                             NPM_SSL_FORCED=1
                             NPM_CERT_UPDATE="false"
@@ -641,9 +864,10 @@ if [[ "$tls_type" == "NPMplus" ]]; then
                         jq -r '.certificate'     <<< "$NPM_CERT_META" > "${TLS_STAGE_DIR}/cert.pem" &&
                         jq -r '.certificate_key' <<< "$NPM_CERT_META" > "${TLS_STAGE_DIR}/privkey.pem" &&
                         safe_install_tls_file "${TLS_STAGE_DIR}/cert.pem" "cert.pem" &&
+                        safe_install_tls_file "${TLS_STAGE_DIR}/cert.pem" "fullchain.pem" &&
                         safe_install_tls_file "${TLS_STAGE_DIR}/privkey.pem" "privkey.pem"
                     }; then
-                        echo "extracted certificate ID $NPM_CERT_ID into /tls path"
+                        echo "extracted certificate ID $NPM_CERT_ID into /contract/tls path"
                         NPM_CERT_ID_NUM="$NPM_CERT_ID"
                         NPM_SSL_FORCED=1
                     else
@@ -663,14 +887,10 @@ if [[ "$tls_type" == "NPMplus" ]]; then
                     rm -rf "${TLS_STAGE_DIR}/existing"
                     if {
                         npm_download_cert "$NPM_CERT_ID" "${TLS_STAGE_DIR}/tls_files.zip" &&
-                        safe_extract_pem_zip "${TLS_STAGE_DIR}/tls_files.zip" "${TLS_STAGE_DIR}/existing"
+                        safe_extract_pem_zip "${TLS_STAGE_DIR}/tls_files.zip" "${TLS_STAGE_DIR}/existing" &&
+                        echo "downloaded certificate ID $NPM_CERT_ID for evernode" &&
+                        safe_install_tls_dir "${TLS_STAGE_DIR}/existing" "true"
                     }; then
-                        echo "downloaded certificate ID $NPM_CERT_ID for evernode"
-                        for tls_file in "${TLS_STAGE_DIR}/existing/"*.pem; do
-                            [[ -f "$tls_file" ]] || continue
-                            tls_newname=$(basename "$tls_file" | sed 's/[0-9]*//g')
-                            safe_install_tls_file "$tls_file" "$tls_newname"
-                        done
                         NPM_CERT_ID_NUM="$NPM_CERT_ID"
                         NPM_SSL_FORCED=1
                     else
@@ -691,36 +911,80 @@ if [[ "$tls_type" == "NPMplus" ]]; then
         fi
         echo
 
-        # ADD proxy host on NPMplus — NEVER overwrite an existing domain/subdomain (it may belong to another VM on the network).
-        fwd_host="$(hostname -I | xargs | cut -d' ' -f1)"
-        base_dom="${custom_docker_domain#www.}"
+        # ADD or UPDATE proxy host on NPMplus — NEVER overwrite a proxy host whose forward_host:forward_port belongs to another instance/VM.
+        # Unified payload: omits optional CrowdSec/cert defaults when unused so it works cleanly across NPMplus v4 & v5.
+        adv_cfg=$'proxy_intercept_errors on;\nreset_timedout_connection on;\nerror_page 500 501 502 503 504 505 506 507 508 @drop;\nlocation @drop {\n  if ($http_x_evr_failover) { return 444; }\n  recursive_error_pages on;\n  proxy_pass http://127.0.0.1:8444;\n  proxy_http_version 1.1;\n  proxy_set_header Host $host;\n  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n  proxy_set_header X-Forwarded-Proto $scheme;\n  proxy_set_header Upgrade $http_upgrade;\n  proxy_set_header Connection $http_connection;\n  proxy_connect_timeout 2s;\n  proxy_read_timeout 60s;\n  proxy_intercept_errors on;\n  error_page 500 502 504 = @drop_final;\n}\nlocation @drop_final { return 444; }\nadd_header X-Served-By '"${EVERNODE_HOSTNAME}"';'
+        npm_cs_disable_bool="false"
+        [[ "${internal_block_exploits:-1}" == "0" || "${internal_block_exploits:-1}" == "false" ]] && npm_cs_disable_bool="true"
         if [[ -z "$NPM_PROXYHOSTS_ID" ]]; then
             echo "adding new proxy host domain $custom_docker_domain to NPMplus."
-            adv_cfg=$'proxy_intercept_errors on;\nreset_timedout_connection on;\nerror_page 500 501 502 503 504 505 506 507 508 @drop;\nlocation @drop { return 444; }\nadd_header X-Served-By '"${EVERNODE_HOSTNAME}"';'
             NPM_PROXY_PAYLOAD=$(jq -n \
                 --arg d1 "$base_dom" \
                 --arg d2 "www.${base_dom}" \
                 --arg fh "$fwd_host" \
                 --argjson fp "${web_port:-80}" \
                 --argjson cid "${NPM_CERT_ID_NUM:-0}" \
-                --argjson sf "${NPM_SSL_FORCED:-0}" \
-                --argjson cs "${internal_block_exploits:-1}" \
+                --argjson cs_off "$npm_cs_disable_bool" \
                 --arg ac "$adv_cfg" \
                 --arg fs "$custom_docker_domain_scheme" \
-                '{domain_names:[$d1,$d2],forward_host:$fh,forward_port:$fp,certificate_id:$cid,ssl_forced:$sf,npmplus_crowdsec_appsec:$cs,advanced_config:$ac,forward_scheme:$fs}')
+                '{domain_names:[$d1,$d2],forward_host:$fh,forward_port:$fp,advanced_config:$ac,forward_scheme:$fs}
+                 + (if $cid > 0 then {certificate_id:$cid,ssl_forced:true} else {} end)
+                 + (if $cs_off then {npmplus_disable_crowdsec_appsec:true} else {} end)')
             NPM_ADD_RESPONSE=$(npm_api POST "/api/nginx/proxy-hosts" "$NPM_PROXY_PAYLOAD" || { echo "something went wrong when adding $custom_docker_domain proxy host" >&2; echo '{"error":"curl_failed"}'; })
             NPM_ADD_RESPONSE_CHECK=$(jq -r '.enabled // "no enabled entry"' <<< "$NPM_ADD_RESPONSE" || echo "jq error")
             if [[ "$NPM_ADD_RESPONSE_CHECK" == "1" || "$NPM_ADD_RESPONSE_CHECK" == "true" ]]; then
                 NPM_PROXYHOSTS_ID=$(echo "$NPM_ADD_RESPONSE" | jq -r '.id')
-                echo "successfully added new proxy host to NPM with domain $custom_docker_domain (ID=$NPM_PROXYHOSTS_ID)."
+                npm_add_err=$(jq -r '.npmplus_nginx_err // .meta.nginx_err // empty' <<< "$NPM_ADD_RESPONSE" 2>/dev/null || echo "")
+                npm_add_online=$(jq -r 'if has("npmplus_nginx_online") then .npmplus_nginx_online elif (.meta? | type == "object" and has("nginx_online")) then .meta.nginx_online else true end' <<< "$NPM_ADD_RESPONSE" 2>/dev/null || echo "true")
+                echo "successfully added new proxy host to NPM with domain $custom_docker_domain (ID=$NPM_PROXYHOSTS_ID, cert ID=${NPM_CERT_ID_NUM:-0}, nginx_online=$npm_add_online)."
+                if [[ -n "$npm_add_err" || "$npm_add_online" == "false" ]]; then
+                    echo "warning: NPMplus reported nginx config error on new proxy host ID=$NPM_PROXYHOSTS_ID: ${npm_add_err:-offline}"
+                fi
                 echo "proxy-hosts $NPM_PROXYHOSTS_ID" >> "$npm_resources"
             else
                 echo "failed to add new proxy host domain $custom_docker_domain. debug_check:$NPM_ADD_RESPONSE_CHECK debug_resp:$NPM_ADD_RESPONSE"
             fi
         else
-            echo "proxy host already exists on NPMplus for $custom_docker_domain (ID=$NPM_PROXYHOSTS_ID);"
-            echo "skipped proxy host modification for $custom_docker_domain (existing NPM_proxyhost_ID=$NPM_PROXYHOSTS_ID)."
+            existing_fwd_host=$(echo "$NPM_PROXYHOSTS_LIST" | jq -r --argjson id "$NPM_PROXYHOSTS_ID" '.[] | select(.id == $id) | .forward_host // ""' | head -n1 || echo "")
+            existing_fwd_port=$(echo "$NPM_PROXYHOSTS_LIST" | jq -r --argjson id "$NPM_PROXYHOSTS_ID" '.[] | select(.id == $id) | (.forward_port // "") | tostring' | head -n1 || echo "")
+            existing_cert_id=$(echo "$NPM_PROXYHOSTS_LIST" | jq -r --argjson id "$NPM_PROXYHOSTS_ID" '.[] | select(.id == $id) | .certificate_id // 0' | head -n1 || echo "0")
+            if [[ "$existing_fwd_host" == "$fwd_host" && "$existing_fwd_port" == "${web_port:-80}" ]]; then
+                # Matched this instance's exact ip:port -> safe to claim in npm_resources & update cert/config!
+                if [[ ! -f "$npm_resources" ]] || ! grep -qx "proxy-hosts ${NPM_PROXYHOSTS_ID}" "$npm_resources" 2>/dev/null; then
+                    echo "proxy-hosts $NPM_PROXYHOSTS_ID" >> "$npm_resources"
+                fi
+                echo "existing proxy host ID=$NPM_PROXYHOSTS_ID matches this instance ($(mask_fwd_host "$existing_fwd_host"):${existing_fwd_port}); updating certificate_id ($existing_cert_id -> ${NPM_CERT_ID_NUM:-0})..."
+                # Omit domain_names & crowdsec keys on PUT (partial patch preserves existing aliases & CrowdSec toggle across v4 & v5).
+                NPM_UPD_PAYLOAD=$(jq -n \
+                    --arg fh "$fwd_host" \
+                    --argjson fp "${web_port:-80}" \
+                    --argjson cid "${NPM_CERT_ID_NUM:-0}" \
+                    --arg ac "$adv_cfg" \
+                    --arg fs "$custom_docker_domain_scheme" \
+                    '{forward_host:$fh,forward_port:$fp,advanced_config:$ac,forward_scheme:$fs}
+                     + (if $cid > 0 then {certificate_id:$cid,ssl_forced:true} else {ssl_forced:false,hsts_enabled:false} end)')
+                NPM_UPD_RESP=$(npm_api PUT "/api/nginx/proxy-hosts/${NPM_PROXYHOSTS_ID}" "$NPM_UPD_PAYLOAD" || echo '{"error":"curl_failed"}')
+                if jq -e '.id != null and .error == null' <<< "$NPM_UPD_RESP" >/dev/null 2>&1; then
+                    upd_cid=$(jq -r '.certificate_id // 0' <<< "$NPM_UPD_RESP" 2>/dev/null || echo "0")
+                    upd_enabled=$(jq -r '.enabled // true' <<< "$NPM_UPD_RESP" 2>/dev/null || echo "true")
+                    upd_online=$(jq -r 'if has("npmplus_nginx_online") then .npmplus_nginx_online elif (.meta? | type == "object" and has("nginx_online")) then .meta.nginx_online else true end' <<< "$NPM_UPD_RESP" 2>/dev/null || echo "true")
+                    upd_err=$(jq -r '.npmplus_nginx_err // .meta.nginx_err // empty' <<< "$NPM_UPD_RESP" 2>/dev/null || echo "")
+                    if [[ -n "$upd_err" || "$upd_online" == "false" ]]; then
+                        echo "warning: NPMplus updated DB for proxy host ID=$NPM_PROXYHOSTS_ID (cert ID=$upd_cid) BUT nginx reported an error (online=$upd_online): ${upd_err:-offline}"
+                    elif [[ "${NPM_CERT_ID_NUM:-0}" != "0" && "$upd_cid" != "${NPM_CERT_ID_NUM:-0}" ]]; then
+                        echo "warning: NPMplus proxy host ID=$NPM_PROXYHOSTS_ID returned cert ID=$upd_cid (expected ${NPM_CERT_ID_NUM:-0}); resp: ${NPM_UPD_RESP:0:200}"
+                    else
+                        echo "successfully updated NPMplus proxy host ID=$NPM_PROXYHOSTS_ID for $custom_docker_domain (cert ID=$upd_cid, enabled=$upd_enabled, nginx_online=$upd_online)."
+                    fi
+                else
+                    echo "warning: failed to update NPMplus proxy host ID=$NPM_PROXYHOSTS_ID: ${NPM_UPD_RESP:0:300}"
+                fi
+            else
+                echo "proxy host already exists on NPMplus for $custom_docker_domain (ID=$NPM_PROXYHOSTS_ID -> $(mask_fwd_host "$existing_fwd_host"):${existing_fwd_port}, expected $(mask_fwd_host "$fwd_host"):${web_port:-80});"
+                echo "skipped proxy host modification for $custom_docker_domain (belongs to another instance or VM)."
+            fi
         fi
+      fi
     fi
   fi
 elif [[ "$tls_type" == "letsencrypt" ]]; then
@@ -738,7 +1002,7 @@ else
 fi
 
 if [[ -f "${sashi_meta_dir}/domain_ssl_update.log" ]] && sudo -H -u "$user" test -d "${user_dir}/${contract_dir}/tls"; then
-    safe_install_tls_file "${sashi_meta_dir}/domain_ssl_update.log" "domain_ssl_update.log" 2>/dev/null || true
+    safe_install_tls_file "${sashi_meta_dir}/domain_ssl_update.log" "domain_ssl_update.log" "quiet" 2>/dev/null || true
 fi
 
 echo "............."

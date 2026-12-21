@@ -513,15 +513,20 @@ for ((i = 0; i < ${#image_array[@]}; i += 2)); do
 
     if [[ "$image_array_name" == "domain" ]]; then
         if [[ "$image_array_value" =~ $DOMAIN_REGEX ]]; then
-            custom_docker_domain="$image_array_value"
+            custom_docker_domain="${image_array_value,,}"
         else
             echo "Ignoring invalid custom domain: $image_array_value"
         fi
     elif [[ "$image_array_name" == "subdomain" ]]; then
-        if [[ "$image_array_value" =~ $SUBDOMAIN_REGEX ]]; then
-            custom_docker_subdomain="$image_array_value"
-        else
+        sub_lc="${image_array_value,,}"
+        host_label_lc="${EVERNODE_HOSTNAME%%.*}"
+        host_label_lc="${host_label_lc,,}"
+        if [[ ! "$image_array_value" =~ $SUBDOMAIN_REGEX ]]; then
             echo "Ignoring invalid custom subdomain: $image_array_value"
+        elif [[ -n "$host_label_lc" && "$sub_lc" == *"$host_label_lc"* ]]; then
+            echo "Ignoring reserved/host subdomain: $image_array_value"
+        else
+            custom_docker_subdomain="$sub_lc"
         fi
     elif [[ "$image_array_name" == "ssl" ]]; then
         [[ "$image_array_value" == "false" ]] && custom_docker_domain_ssl="false"
@@ -640,6 +645,8 @@ for ((i = 0; i < ${#image_array[@]}; i += 2)); do
         fi
     fi
 done
+
+[[ -n "$custom_docker_domain" ]] && custom_docker_subdomain=""
 
 # Validate no duplicate internal container ports (peer is published for both TCP & UDP).
 duplicate_port=$(printf '%s\n' "$internal_peer_port" "$internal_user_port" "$internal_gptcp1_port" "$internal_gptcp2_port" | sort | uniq -d | head -1)
@@ -1409,6 +1416,10 @@ if [[ "$TLS_TYPE" == "NPMplus" ]]; then
         fi
     fi
 
+    # Compute 2-digit slot (00..99, no hyphen) once so ssl.env, env.vars, and domain_ssl_update.sh always agree.
+    instance_slot=$(printf '%02d' "$((10#${user_port} % 100))")
+    default_slot_domain="${EVERNODE_HOSTNAME%%.*}${instance_slot}.${EVERNODE_HOSTNAME#*.}"
+
     # Write per-instance root-only ssl.env (no NPM_TOKEN or host SSL private key exposed to tenant user)
     cat > "$sashi_meta_dir/ssl.env" <<EOF_SSL_ENV
 user=$(printf '%q' "$user")
@@ -1424,7 +1435,8 @@ custom_docker_domain=$(printf '%q' "$custom_docker_domain")
 custom_docker_subdomain=$(printf '%q' "$custom_docker_subdomain")
 internal_block_exploits=$(printf '%q' "${internal_block_exploits:-1}")
 tls_type=$(printf '%q' "$TLS_TYPE")
-instance_slot=$(printf '%q' "${user_port: -1}")
+instance_slot=$(printf '%q' "$instance_slot")
+user_port=$(printf '%q' "$user_port")
 web_port=$(printf '%q' "$gp_tcp_port_start")
 EVERNODE_HOSTNAME=$(printf '%q' "$EVERNODE_HOSTNAME")
 cleanup_script=$(printf '%q' "$cleanup_script")
@@ -1436,12 +1448,11 @@ EOF_SSL_ENV
     [[ -x "$script_dir/domain_ssl_update.sh" ]] || echo "Warning: missing $script_dir/domain_ssl_update.sh"
 
     if [[ -n "$custom_docker_subdomain" ]]; then
-        custom_docker_domain="$custom_docker_subdomain.${EVERNODE_HOSTNAME#*.}"
+        custom_docker_domain="${custom_docker_subdomain}.${EVERNODE_HOSTNAME#*.}"
         echo "subdomain request detected, assigning domain as $custom_docker_domain"
     fi
     if [[ -z "$custom_docker_domain" ]]; then
-        instance_slot=${user_port: -1}
-        custom_docker_domain="${EVERNODE_HOSTNAME%%.*}-${instance_slot}.${EVERNODE_HOSTNAME#*.}"
+        custom_docker_domain="$default_slot_domain"
         custom_docker_subdomain="${custom_docker_domain%%.*}"
         echo "no custom domain settings found, setting up a default route of, $custom_docker_domain"
     fi

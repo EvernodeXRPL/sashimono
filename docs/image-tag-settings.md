@@ -60,7 +60,7 @@ Duplicate internal TCP or UDP ports fail installation with `INVALID_IMAGE_SETTIN
 | Switch | Format / Values | Description |
 |---|---|---|
 | `--domain--<fqdn>` | Valid FQDN | Custom domain (requires `INSTANCE_PUBKEY` in DNS TXT record) |
-| `--subdomain--<label>` | Valid DNS label | Subdomain under the host's base domain |
+| `--subdomain--<label>` | Valid DNS label | Subdomain under the host's base domain (rejects labels containing the host label or matching `proxy.blacklist`; falls back to a free default slot route `<host><2-digit-slot>.<base>`) |
 | `--ssl--false` | `false` (default `true`) | Disable TLS certificate provisioning on NPMplus |
 | `--proxyssl--false` | `false` (default `true`) | Forward proxy traffic to instance over `http` instead of `https` |
 | `--dns--<mode>` | `dns` (default) / other | Control ACME DNS-01 fallback behavior |

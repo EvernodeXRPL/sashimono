@@ -3,7 +3,7 @@
 
 namespace util
 {
-    constexpr const char *RUN_SH = "chmod +x %s && sudo bash %s %s"; // Enable execute permission before running in case bash script does not have the permission.
+    constexpr size_t MAX_IMAGE_NAME_LEN = 512;
 
     const std::string to_hex(const std::string_view bin)
     {
@@ -421,23 +421,20 @@ namespace util
      */
     int execute_bash_file(std::string_view file_name, std::vector<std::string> &output_params, const std::vector<std::string_view> &input_params)
     {
-        std::string params = "";
-        for (auto itr = input_params.begin(); itr != input_params.end(); itr++)
+        // Enable execute permission before running in case bash script does not have the permission.
+        const std::string quoted_file = shell_quote(file_name);
+        std::string command = "chmod +x " + quoted_file + " && sudo bash " + quoted_file;
+        for (const std::string_view param : input_params)
         {
+            // Params can hold tenant input, so each one is quoted to stop the shell from interpreting it.
             // Empty params are appended as '-' to preserve param order.
-            params.append(itr->empty() ? "-" : *itr);
-
-            if (std::next(itr) != input_params.end())
-                params.append(" ");
+            command.append(" ").append(shell_quote(param.empty() ? "-" : param));
         }
-        const int len = 23 + (file_name.length() * 2) + params.length();
-        char command[len];
-        sprintf(command, RUN_SH, file_name.data(), file_name.data(), params.empty() ? "\0" : params.data());
 
-        FILE *fpipe = popen(command, "r");
+        FILE *fpipe = popen(command.c_str(), "r");
         if (fpipe == NULL)
         {
-            LOG_ERROR << "Error on popen for command " << std::string(command);
+            LOG_ERROR << "Error on popen for command " << command;
             return -1;
         }
 
@@ -492,6 +489,52 @@ namespace util
         }
 
         return 0;
+    }
+
+    /**
+     * Quotes the given string so a POSIX shell takes it as a single literal argument.
+     * @param str String to quote.
+     * @return Single quoted string.
+     */
+    const std::string shell_quote(std::string_view str)
+    {
+        std::string quoted = "'";
+        for (const char c : str)
+        {
+            if (c == '\'')
+                quoted.append("'\\''");
+            else
+                quoted.push_back(c);
+        }
+        quoted.push_back('\'');
+        return quoted;
+    }
+
+    /**
+     * Checks whether a tenant provided image name (including its "--" settings) only has the characters
+     * allowed in a docker image reference. Anything else could be interpreted by the scripts run as root.
+     * @param image Full image name given by the tenant.
+     * @return true if the image name is safe to use. Otherwise false.
+     */
+    bool is_safe_image_name(std::string_view image)
+    {
+        const auto is_alnum = [](const char c)
+        { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); };
+
+        // The first character check also prevents the name from being taken as a command line option.
+        if (image.empty() || image.size() > MAX_IMAGE_NAME_LEN || !is_alnum(image.front()))
+            return false;
+
+        // The name is also used to build the local image path.
+        if (image.find("/..") != std::string_view::npos)
+            return false;
+
+        for (const char c : image)
+        {
+            if (!is_alnum(c) && c != '.' && c != '_' && c != '-' && c != '/' && c != ':' && c != '@')
+                return false;
+        }
+        return true;
     }
 
 } // namespace util

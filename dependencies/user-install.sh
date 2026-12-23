@@ -27,6 +27,11 @@ if [ -z "$cpu" ] || [ -z "$memory" ] || [ -z "$swapmem" ] || [ -z "$disk" ] || [
     echo "INVALID_PARAMS,INST_ERR" && exit 1
 fi
 
+# The image name comes from the tenant and this script runs as root. Only allow docker image reference characters.
+# "/.." is rejected because the name is also used to build the local image path.
+image_regex='^[A-Za-z0-9][A-Za-z0-9._/:@-]*$'
+([ ${#docker_image} -gt 512 ] || [[ ! "$docker_image" =~ $image_regex ]] || [[ "$docker_image" == *"/.."* ]]) && echo "INVALID_IMAGE,INST_ERR" && exit 1
+
 prefix="sashi"
 suffix=$(date +%s%N) # Epoch nanoseconds
 user="$prefix$suffix"
@@ -39,7 +44,11 @@ docker_bin=$script_dir/dockerbin
 docker_img_dir=$docker_bin/images
 docker_service="docker.service"
 docker_pull_timeout_secs=180
-cleanup_script=$user_dir/uninstall_cleanup.sh
+# Root runs this at uninstall, so it must stay in a root only directory.
+cleanup_dir=/etc/sashimono/cleanup
+cleanup_script=$cleanup_dir/$user.sh
+# Cleanup commands added by the instance user's own scripts. Uninstall runs this as the instance user.
+user_cleanup_script=$user_dir/uninstall_cleanup.sh
 gp_udp_port_count=2
 gp_tcp_port_count=2
 osversion=$(grep -ioP '^VERSION_ID=\K.+' /etc/os-release)
@@ -119,6 +128,9 @@ usermod -a -G $group $user
 loginctl enable-linger $user # Enable lingering to support rootless dockerd service installation.
 chmod o-rwx "$user_dir"
 echo "Created '$user' user."
+
+# Create the cleanup script directory with root only access.
+mkdir -p $cleanup_dir && chown root:root $cleanup_dir && chmod 700 $cleanup_dir || rollback "CLEANUP_DIR_ERR"
 
 # Creating a secondary user for the contract.
 # This is the respective host user for the child user of the sashimono user inside docker container.
@@ -317,6 +329,11 @@ for ((i = 1; i < ${#image_array[@]}; i += 2)); do
             echo "found env1, key>$internal_env4_key value>$internal_env4_value"
         fi
     fi
+done
+
+# Ports are used in arithmetic expansions below, where bash would execute commands embedded in a non numeric value.
+for port in "$internal_peer_port" "$internal_user_port" "$internal_gptcp1_port" "$internal_gpudp1_port" "$internal_gptcp2_port" "$internal_gpudp2_port"; do
+    [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$port" -le 65535 ] || rollback "INVALID_PORT"
 done
 
 # adjust docker_pull_image, and set a "default" custom_docker_image, only if custom settings have been detected
@@ -810,7 +827,7 @@ if [[ "\$tls_type" == "NPMplus" ]]; then
                                 mv "\$tls_file" "$user_dir/$contract_dir/tls/\$tls_newname"
                             done
                             chown -R $user:$user $user_dir/$contract_dir/tls
-                            if [[ "\$NPM_CERT_ID_WILD" == "false" ]]; then echo "curl -k -m 100 -X DELETE -H \"Content-Type: application/json; charset=UTF-8\" -H \"Authorization: Bearer \$NPM_TOKEN\" \$NPM_URL/api/nginx/certificates/\$NPM_CERT_ID" >>$cleanup_script; fi
+                            if [[ "\$NPM_CERT_ID_WILD" == "false" ]]; then echo "curl -k -m 100 -X DELETE -H \"Content-Type: application/json; charset=UTF-8\" -H \"Authorization: Bearer \$NPM_TOKEN\" \$NPM_URL/api/nginx/certificates/\$NPM_CERT_ID" >>$user_cleanup_script; fi
                             NPM_CERT_ID_STRING=",\"certificate_id\":\$NPM_CERT_ID,\"ssl_forced\":1"
                         else
                             echo "failed to download and unzip certificate ID \$NPM_CERT_ID, setting up domain with no SSL."
@@ -821,7 +838,7 @@ if [[ "\$tls_type" == "NPMplus" ]]; then
                     fi
                 else
                     echo "certificate added, for host domain \$custom_docker_domain, with ID:\$NPM_CERT_ID   WILDCARD:\$NPM_CERT_ID_WILD"
-                    if [[ "\$NPM_CERT_ID_WILD" == "false" ]]; then echo "curl -k -m 100 -X DELETE -H \"Content-Type: application/json; charset=UTF-8\" -H \"Authorization: Bearer \$NPM_TOKEN\" \$NPM_URL/api/nginx/certificates/\$NPM_CERT_ID" >>$cleanup_script; fi
+                    if [[ "\$NPM_CERT_ID_WILD" == "false" ]]; then echo "curl -k -m 100 -X DELETE -H \"Content-Type: application/json; charset=UTF-8\" -H \"Authorization: Bearer \$NPM_TOKEN\" \$NPM_URL/api/nginx/certificates/\$NPM_CERT_ID" >>$user_cleanup_script; fi
                     NPM_CERT_ID_STRING=",\"certificate_id\":\$NPM_CERT_ID,\"ssl_forced\":1"
                 fi
             elif [ "\$NPM_CERT_PROVIDER" != "other" ]; then
@@ -837,7 +854,7 @@ if [[ "\$tls_type" == "NPMplus" ]]; then
                         mv "\$tls_file" "$user_dir/$contract_dir/tls/\$tls_newname"
                     done
                     chown -R $user:$user $user_dir/$contract_dir/tls
-                    if [[ "\$NPM_CERT_ID_WILD" == "false" ]]; then echo "curl -k -m 100 -X DELETE -H \"Content-Type: application/json; charset=UTF-8\" -H \"Authorization: Bearer \$NPM_TOKEN\" \$NPM_URL/api/nginx/certificates/\$NPM_CERT_ID" >>$cleanup_script; fi
+                    if [[ "\$NPM_CERT_ID_WILD" == "false" ]]; then echo "curl -k -m 100 -X DELETE -H \"Content-Type: application/json; charset=UTF-8\" -H \"Authorization: Bearer \$NPM_TOKEN\" \$NPM_URL/api/nginx/certificates/\$NPM_CERT_ID" >>$user_cleanup_script; fi
                     NPM_CERT_ID_STRING=",\"certificate_id\":\$NPM_CERT_ID,\"ssl_forced\":1"
                 else
                     echo "failed to download and unzip certificate ID \$NPM_CERT_ID, setting up domain with no SSL."
@@ -863,7 +880,7 @@ if [[ "\$tls_type" == "NPMplus" ]]; then
             if [[ "\$NPM_ADD_RESPONSE_CHECK" == "1" || "\$NPM_ADD_RESPONSE_CHECK" == "true" ]]; then
                 echo "added new proxy host to NPM with domain \$custom_docker_domain"
                 NPM_PROXYHOSTS_ID=\$( echo "\$NPM_ADD_RESPONSE" | jq -r '.id')
-                echo "curl -k -s -m 100 -X DELETE -H \"Content-Type: application/json; charset=UTF-8\" -H \"Authorization: Bearer \$NPM_TOKEN\" \$NPM_URL/api/nginx/proxy-hosts/\$NPM_PROXYHOSTS_ID >/dev/null 2>&1" >>$cleanup_script
+                echo "curl -k -s -m 100 -X DELETE -H \"Content-Type: application/json; charset=UTF-8\" -H \"Authorization: Bearer \$NPM_TOKEN\" \$NPM_URL/api/nginx/proxy-hosts/\$NPM_PROXYHOSTS_ID >/dev/null 2>&1" >>$user_cleanup_script
             else
                 echo "failed to add new proxy host domain on NPM+ \$custom_docker_domain, this will cause issues connecting via this domain. (debug_check:\$NPM_ADD_RESPONSE_CHECK   debug_response:\$NPM_ADD_RESPONSE )"
             fi
@@ -873,7 +890,7 @@ if [[ "\$tls_type" == "NPMplus" ]]; then
             NPM_EDIT_RESPONSE_CHECK=\$(jq -r '.enabled // "no enabled entry"' <<< "\$NPM_EDIT_RESPONSE" || echo "jq error, no json output?")
             if [[ "\$NPM_EDIT_RESPONSE_CHECK" == "1" || "\$NPM_EDIT_RESPONSE_CHECK" == "true" ]]; then
                 echo "updated proxy host with domain \$custom_docker_domain"
-                echo "curl -k -s -m 100 -X DELETE -H \"Content-Type: application/json; charset=UTF-8\" -H \"Authorization: Bearer \$NPM_TOKEN\" \$NPM_URL/api/nginx/proxy-hosts/\$NPM_PROXYHOSTS_ID >/dev/null 2>&1" >>$cleanup_script
+                echo "curl -k -s -m 100 -X DELETE -H \"Content-Type: application/json; charset=UTF-8\" -H \"Authorization: Bearer \$NPM_TOKEN\" \$NPM_URL/api/nginx/proxy-hosts/\$NPM_PROXYHOSTS_ID >/dev/null 2>&1" >>$user_cleanup_script
             else
                 echo "failed to edit proxy host domain on NPM+, this will cause issues connecting via this domain. ( debug_check:\$NPM_EDIT_RESPONSE_CHECK    debug_response:\$NPM_EDIT_RESPONSE )"
             fi
@@ -893,7 +910,7 @@ else
     echo "no custom domain setup triggered... "
     echo
 fi
-cp $user_dir/.docker/domain_ssl_update.log $user_dir/$contract_dir/tls/domain_ssl_update.log
+cp --remove-destination $user_dir/.docker/domain_ssl_update.log $user_dir/$contract_dir/tls/domain_ssl_update.log
 
 echo "............."
 EOF
@@ -1002,7 +1019,7 @@ chmod +x "$user_dir"/.docker/docker_recreate.sh
 
 quota_crontab_awk_cmd="awk ''\'NR==3 {print \\\\\$2}''\'"
 quota_crontab_sed_cmd='sed \\"s/^DISK_USED_BYTES=.*/DISK_USED_BYTES=\\$USED_BYTES/\\"'
-quota_crontab_entry='echo "*/5 * * * * USED_BYTES=\\$(quota -u '${user}' 2>/dev/null | '${quota_crontab_awk_cmd}' || echo \\"0\\") && '${quota_crontab_sed_cmd}' \\"'${user_dir}'/'${contract_dir}'/env.vars\\" > \\"'${user_dir}'/'${contract_dir}'/env.vars.tmp\\" && [ -s '${user_dir}'/'${contract_dir}'/env.vars.tmp ] && mv \\"'${user_dir}'/'${contract_dir}'/env.vars.tmp\\" \\"'${user_dir}'/'${contract_dir}'/env.vars\\"" | crontab -'
+quota_crontab_entry='echo "*/5 * * * * USED_BYTES=\\$(quota -u '${user}' 2>/dev/null | '${quota_crontab_awk_cmd}' || echo \\"0\\") && '${quota_crontab_sed_cmd}' \\"'${user_dir}'/'${contract_dir}'/env.vars\\" > \\"'${user_dir}'/.docker/env.vars.tmp\\" && [ -s '${user_dir}'/.docker/env.vars.tmp ] && mv -fT \\"'${user_dir}'/.docker/env.vars.tmp\\" \\"'${user_dir}'/'${contract_dir}'/env.vars\\"" | crontab -'
 domain_ssl_update_1='(crontab -l 2>/dev/null; echo "0 0 */7 * * sleep \\$((RANDOM*3540/32768)) && /usr/bin/bash '${user_dir}'/.docker/domain_ssl_update.sh 2>&1 | tee -a '${user_dir}'/.docker/domain_ssl_update.log") | crontab -'
 domain_ssl_update_2='bash "'${user_dir}'/.docker/domain_ssl_update.sh" 2>&1 | tee -a '${user_dir}'/.docker/domain_ssl_update.log'
 
@@ -1020,7 +1037,7 @@ ExecStart=/bin/bash -c ' \\
   while read -r create_event; do \\
     echo "Handling event: \${create_event}" >> "${user_dir}/.docker/docker_recreate.log"; \\
     bash "${user_dir}/.docker/docker_recreate.sh" 2>&1 | tee -a ${user_dir}/.docker/docker_recreate.log; \\
-    cp ${user_dir}/.docker/env.vars ${user_dir}/${contract_dir}/env.vars; \\
+    cp --remove-destination ${user_dir}/.docker/env.vars ${user_dir}/${contract_dir}/env.vars; \\
     ${quota_crontab_entry}; \\
     ${domain_ssl_update_1}; \\
     ${domain_ssl_update_2}; \\
@@ -1042,13 +1059,13 @@ echo "crontab -u $user -r" >>$cleanup_script
 echo "sudo nft flush table ip docker_filter_$user_id 2>/dev/null && sudo nft delete table ip docker_filter_$user_id 2>/dev/null && echo \"Cleaned up docker_filter_$user_id table\"" >>$cleanup_script
 echo "nft list ruleset > /etc/nftables.conf" >>$cleanup_script
 echo "cat $user_dir/.docker/domain_ssl_update.log >> /root/domain_ssl_update.log" >>$cleanup_script
-chown -R $user:$user $cleanup_script
+chmod 700 $cleanup_script
 
 else
     echo "no user custom docker settings detected, only adding env.vars file and quota system."
     quota_crontab_awk_cmd="awk ''\'NR==3 {print \\\\\$2}''\'"
     quota_crontab_sed_cmd='sed \\"s/^DISK_USED_BYTES=.*/DISK_USED_BYTES=\\$USED_BYTES/\\"'
-    quota_crontab_entry='echo "*/5 * * * * USED_BYTES=\\$(quota -u '${user}' 2>/dev/null | '${quota_crontab_awk_cmd}' || echo \\"0\\") && '${quota_crontab_sed_cmd}' \\"'${user_dir}'/'${contract_dir}'/env.vars\\" > \\"'${user_dir}'/'${contract_dir}'/env.vars.tmp\\" && [ -s '${user_dir}'/'${contract_dir}'/env.vars.tmp ] && mv \\"'${user_dir}'/'${contract_dir}'/env.vars.tmp\\" \\"'${user_dir}'/'${contract_dir}'/env.vars\\"" | crontab -'
+    quota_crontab_entry='echo "*/5 * * * * USED_BYTES=\\$(quota -u '${user}' 2>/dev/null | '${quota_crontab_awk_cmd}' || echo \\"0\\") && '${quota_crontab_sed_cmd}' \\"'${user_dir}'/'${contract_dir}'/env.vars\\" > \\"'${user_dir}'/.docker/env.vars.tmp\\" && [ -s '${user_dir}'/.docker/env.vars.tmp ] && mv -fT \\"'${user_dir}'/.docker/env.vars.tmp\\" \\"'${user_dir}'/'${contract_dir}'/env.vars\\"" | crontab -'
     echo "no custom port or other user settings found. setting up recreate service to copy .vars file and default domain-farwading/proxy-host"
     if [[ "$TLS_TYPE" == "NPMplus" ]] && [[ "$docker_pull_image" != *"reputation"* ]]; then
         domain_ssl_update_1='(crontab -l 2>/dev/null; echo "0 0 */7 * * sleep \\$((RANDOM*3540/32768)) && /usr/bin/bash '${user_dir}'/.docker/domain_ssl_update.sh 2>&1 | tee -a '${user_dir}'/.docker/domain_ssl_update.log") | crontab -'
@@ -1071,7 +1088,7 @@ Restart=on-failure
 ExecStart=/bin/bash -c ' \\
   ${docker_bin}/docker events --filter event=create | \\
   while read -r create_event; do \\
-    cp "${user_dir}/.docker/env.vars" "${user_dir}/${contract_dir}/env.vars"; \\
+    cp --remove-destination "${user_dir}/.docker/env.vars" "${user_dir}/${contract_dir}/env.vars"; \\
     ${quota_crontab_entry}; \\
     ${domain_ssl_update_1}; \\
     ${domain_ssl_update_2}; \\
@@ -1092,7 +1109,7 @@ EOF
     echo "sudo nft flush table ip docker_filter_$user_id 2>/dev/null && sudo nft delete table ip docker_filter_$user_id 2>/dev/null && echo \"Cleaned up docker_filter_$user_id table\"" >>$cleanup_script
     echo "nft list ruleset > /etc/nftables.conf" >>$cleanup_script
     echo "cat $user_dir/.docker/domain_ssl_update.log >> /root/domain_ssl_update.log" >>$cleanup_script
-    chown -R $user:$user $cleanup_script
+    chmod 700 $cleanup_script
 
 fi
 

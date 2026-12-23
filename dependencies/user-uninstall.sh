@@ -29,7 +29,8 @@ user_id=$(id -u "$user")
 user_runtime_dir="/run/user/$user_id"
 script_dir=$(dirname "$(realpath "$0")")
 docker_bin=$script_dir/dockerbin
-cleanup_script=$user_dir/uninstall_cleanup.sh
+cleanup_script=/etc/sashimono/cleanup/$user.sh
+user_cleanup_script=$user_dir/uninstall_cleanup.sh
 gp_udp_port_count=2
 gp_tcp_port_count=2
 
@@ -55,6 +56,14 @@ sudo -u "$user" XDG_RUNTIME_DIR="$user_runtime_dir" systemctl --user disable "$l
 # Uninstall rootless dockerd.
 echo "Uninstalling rootless dockerd."
 sudo -H -u "$user" PATH="$docker_bin":"$PATH" XDG_RUNTIME_DIR="$user_runtime_dir" "$docker_bin"/dockerd-rootless-setuptool.sh uninstall
+
+# This file is writable by the instance user, so never run it as root.
+# It runs before the user processes are terminated, so anything it leaves behind gets killed as well.
+# setsid and the redirects keep it away from the terminal and output of the root process.
+if [ -f "$user_cleanup_script" ]; then
+    echo "Executing user cleanup script as '$user'..."
+    sudo -H -u "$user" setsid -w timeout -k 5 300 /bin/bash "$user_cleanup_script" </dev/null >/dev/null 2>&1
+fi
 
 # Gracefully terminate user processes.
 echo "Terminating user processes."
@@ -145,10 +154,19 @@ done
 echo "Deleting contract user '$contract_user'"
 userdel "$contract_user"
 
-if [ -f $cleanup_script ]; then
+if [ -f "$cleanup_script" ]; then
     echo "Executing cleanup script..."
-    chmod +x $cleanup_script
-    /bin/bash -c $cleanup_script
+    /bin/bash "$cleanup_script"
+    rm -f "$cleanup_script"
+else
+    # Instances created by older versions only have the user owned cleanup script, which cannot be trusted.
+    # So do the root level cleanup here. An outbound ipv6 address has to be removed manually.
+    echo "No root cleanup script found. Cleaning up the known resources of '$user'."
+    crontab -u "$user" -r 2>/dev/null
+    nft delete table ip "docker_filter_$user_id" 2>/dev/null
+    nft delete table ip6 "docker_filter_$user_id" 2>/dev/null
+    [ -f /etc/nftables.conf ] && nft list ruleset >/etc/nftables.conf
+    grep -qs "^ip addr del" "$user_cleanup_script" && echo "WARNING: The outbound ipv6 address of '$user' was not removed from the host."
 fi
 
 echo "Deleting user '$user'"

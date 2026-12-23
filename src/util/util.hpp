@@ -65,6 +65,10 @@ namespace util
 
     int execute_bash_cmd(const char *command, char *output, const int output_len);
 
+    const std::string shell_quote(std::string_view str);
+
+    bool is_safe_image_name(std::string_view image);
+
 } // namespace util
 
 #endif

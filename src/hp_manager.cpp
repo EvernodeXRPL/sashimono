@@ -165,6 +165,14 @@ namespace hp
         //     return -1;
         // }
 
+        // The image name comes from the tenant and is passed to scripts which run as root.
+        if (!util::is_safe_image_name(image))
+        {
+            error_msg = DOCKER_IMAGE_INVALID;
+            LOG_ERROR << "Provided docker image name has invalid characters or length.";
+            return -1;
+        }
+
         std::string image_name = image;
 
         ports instance_ports;
@@ -322,7 +330,8 @@ namespace hp
         const std::string gp_udp_port_1 = std::to_string(assigned_ports.gp_udp_port_start);
         const std::string gp_udp_port_2 = std::to_string(assigned_ports.gp_udp_port_start + 1);
         const std::string timeout = std::to_string(DOCKER_CREATE_TIMEOUT_SECS);
-        const int len = 376 + username.length() + timeout.length() + conf::ctx.exe_dir.length() + container_name.length() + (user_port.length() * 2) + (peer_port.length() * 4) + (gp_tcp_port_1.length() * 2) + (gp_tcp_port_2.length() * 2) + (gp_udp_port_1.length() * 2) + (gp_udp_port_2.length() * 2) + contract_dir.length() + image_name.length();
+        const std::string quoted_image = util::shell_quote(image_name);
+        const int len = 376 + username.length() + timeout.length() + conf::ctx.exe_dir.length() + container_name.length() + (user_port.length() * 2) + (peer_port.length() * 4) + (gp_tcp_port_1.length() * 2) + (gp_tcp_port_2.length() * 2) + (gp_udp_port_1.length() * 2) + (gp_udp_port_2.length() * 2) + contract_dir.length() + quoted_image.length();
         char command[len];
         sprintf(command, DOCKER_CREATE, username.data(), timeout.data(), conf::ctx.exe_dir.data(), container_name.data(),
                 user_port.data(), user_port.data(),
@@ -332,7 +341,7 @@ namespace hp
                 gp_tcp_port_2.data(), gp_tcp_port_2.data(),
                 gp_udp_port_1.data(), gp_udp_port_1.data(),
                 gp_udp_port_2.data(), gp_udp_port_2.data(),
-                contract_dir.data(), image_name.data());
+                contract_dir.data(), quoted_image.data());
 
         LOG_INFO << "Creating the docker container. name: " << container_name;
         if (system(command) != 0)

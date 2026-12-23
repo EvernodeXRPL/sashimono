@@ -365,13 +365,20 @@ function check_dependencies() {
     fi
 
     stage "Setting up acme.sh"
-    if curl -o "$SASHIMONO_BIN/acme.sh" --fail -sL -m 60 https://raw.githubusercontent.com/acmesh-official/acme.sh/$desired_acme_sh_version/acme.sh &&
-        sha256sum --status -c <<<"$desired_acme_sh_sha256  $SASHIMONO_BIN/acme.sh"; then
-        chmod +x "$SASHIMONO_BIN/acme.sh"
+    if [ -x "$SASHIMONO_BIN/acme.sh" ] && sha256sum --status -c <<<"$desired_acme_sh_sha256  $SASHIMONO_BIN/acme.sh" 2>/dev/null; then
+        echo "acme.sh $desired_acme_sh_version is already installed and verified."
     else
-        rm -f "$SASHIMONO_BIN/acme.sh"
-        echo "Error when setting up acme.sh $desired_acme_sh_version."
-        info "Warning: Setting up acme.sh failed. Instances with a custom domain cannot be created until it is installed."
+        local acme_tmp
+        acme_tmp=$(mktemp)
+        if curl -o "$acme_tmp" --fail -sL -m 60 "https://raw.githubusercontent.com/acmesh-official/acme.sh/$desired_acme_sh_version/acme.sh" &&
+            sha256sum --status -c <<<"$desired_acme_sh_sha256  $acme_tmp"; then
+            install -m 0755 "$acme_tmp" "$SASHIMONO_BIN/acme.sh"
+            rm -f "$acme_tmp"
+        else
+            rm -f "$acme_tmp"
+            echo "Error when setting up acme.sh $desired_acme_sh_version."
+            info "Warning: Setting up acme.sh failed. Instances with a custom domain cannot be created until it is installed."
+        fi
     fi
 }
 
@@ -565,8 +572,8 @@ rm -r "$tmp"
 # Install Sashimono agent binaries into sashimono bin dir.
 cp "$script_dir"/{sagent,hpfs,user-cgcreate.sh,user-firewall.sh,user-install.sh,authz.py,swarm_autolock.py,domain_ssl_update.sh,host-hardening.sh,dns_evernode.sh,user-uninstall.sh,docker-registry-uninstall.sh} $SASHIMONO_BIN
 chmod -R +x $SASHIMONO_BIN
-chown root:root "$SASHIMONO_BIN"/{user-install.sh,authz.py,swarm_autolock.py,domain_ssl_update.sh,host-hardening.sh}
-chmod 0755 "$SASHIMONO_BIN"/{user-install.sh,authz.py,swarm_autolock.py,host-hardening.sh}
+chown root:root "$SASHIMONO_BIN"/{user-install.sh,authz.py,swarm_autolock.py,domain_ssl_update.sh,host-hardening.sh,dns_evernode.sh}
+chmod 0755 "$SASHIMONO_BIN"/{user-install.sh,authz.py,swarm_autolock.py,host-hardening.sh,dns_evernode.sh}
 chmod 0700 "$SASHIMONO_BIN/domain_ssl_update.sh"
 ln -sfn "$SASHIMONO_BIN/domain_ssl_update.sh" "$SASHIMONO_DATA/domain_ssl_update.sh"
 

@@ -38,7 +38,8 @@ apt-get install -y --no-install-recommends \
     libsodium-dev \
     libsqlite3-dev \
     libssl-dev \
-    python3-pip
+    python3-pip \
+    wget
 
 fetch https://github.com/Kitware/CMake/releases/download/v3.16.0-rc3/cmake-3.16.0-rc3-Linux-x86_64.tar.gz \
     b59df384fc377962ccd05aa8cc1b99b130de8d7b6a58e3e39e58ad0fd9b1e2fc

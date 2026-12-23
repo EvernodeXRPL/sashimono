@@ -72,6 +72,8 @@ namespace util
 
     bool is_valid_docker_image_ref(std::string_view ref);
 
+    bool is_safe_image_input(std::string_view image);
+
     bool is_valid_cap_name(std::string_view cap);
 
     bool is_valid_host_mapping(std::string_view mapping);

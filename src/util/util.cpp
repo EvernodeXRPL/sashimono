@@ -53,6 +53,26 @@ namespace util
     }
 
     /**
+     * Validates that a raw tenant image string (including any "--" settings tail) contains
+     * no control/whitespace, quote, backslash, or shell command-substitution metacharacters.
+     */
+    bool is_safe_image_input(std::string_view image)
+    {
+        if (image.empty() || image.size() > 4096)
+            return false;
+        for (const char c : image)
+        {
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (uc <= 0x20 || uc == 0x7f ||
+                c == '$' || c == '`' || c == '(' || c == ')' ||
+                c == ';' || c == '|' || c == '<' || c == '>' ||
+                c == '"' || c == '\'' || c == '\\')
+                return false;
+        }
+        return true;
+    }
+
+    /**
      * Validates a safe Linux capability name (e.g. NET_ADMIN).
      */
     bool is_valid_cap_name(std::string_view cap)

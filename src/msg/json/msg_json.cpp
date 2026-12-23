@@ -743,6 +743,21 @@ namespace msg::json
      * @param instances Instance list.
      *
      */
+    static void append_json_escaped(std::string &out, std::string_view s)
+    {
+        static constexpr char HEX[] = "0123456789abcdef";
+        for (const char c : s)
+        {
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(c); }
+            else if (c == '\n') out.append("\\n");
+            else if (c == '\r') out.append("\\r");
+            else if (c == '\t') out.append("\\t");
+            else if (uc < 0x20) { out.append("\\u00"); out.push_back(HEX[uc >> 4]); out.push_back(HEX[uc & 0x0f]); }
+            else out.push_back(c);
+        }
+    }
+
     void build_list_response(std::string &msg, const std::vector<hp::instance_info> &instances, const std::vector<hp::lease_info> &leases)
     {
         const uint32_t message_size = (INSTANCE_INFO_SIZE * instances.size()) + 3;
@@ -756,23 +771,23 @@ namespace msg::json
             msg += "{\"";
             msg += "name";
             msg += SEP_COLON;
-            msg += instance.container_name;
+            append_json_escaped(msg, instance.container_name);
             msg += SEP_COMMA;
             msg += "user";
             msg += SEP_COLON;
-            msg += instance.username;
+            append_json_escaped(msg, instance.username);
             msg += SEP_COMMA;
             msg += "image";
             msg += SEP_COLON;
-            msg += instance.image_name;
+            append_json_escaped(msg, instance.image_name);
             msg += SEP_COMMA;
             msg += "contract_id";
             msg += SEP_COLON;
-            msg += instance.contract_id;
+            append_json_escaped(msg, instance.contract_id);
             msg += SEP_COMMA;
             msg += "status";
             msg += SEP_COLON;
-            msg += instance.status;
+            append_json_escaped(msg, instance.status);
             msg += SEP_COMMA;
             msg += "peer_port";
             msg += SEP_COLON_NOQUOTE;

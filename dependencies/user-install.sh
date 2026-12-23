@@ -419,6 +419,12 @@ for pattern in ${IMAGE_BLOCK_LIST[@]+"${IMAGE_BLOCK_LIST[@]}"}; do
     fi
 done
 
+# Reject control/whitespace, quotes, backslashes, or shell metacharacters anywhere in the raw image string.
+UNSAFE_IMAGE_RE=$'[[:cntrl:][:space:]$`();|<>"\'\\]'
+if (( ${#docker_image} > 4096 )) || [[ "$docker_image" =~ $UNSAFE_IMAGE_RE ]]; then
+    image_settings_error "Image contains disallowed control, whitespace, quote, or shell characters."
+fi
+
 # Parse image reference & custom "--" settings cleanly BEFORE user creation.
 # Supports arbitrarily long settings (>128 chars) on both tagged ("repo:v1--...") and tagless ("repo--...") images,
 # matching strip_image_settings() in hp_manager.cpp while only enforcing Docker's 128-char limit on the actual tag.
@@ -533,7 +539,11 @@ for ((i = 0; i < ${#image_array[@]}; i += 2)); do
     elif [[ "$image_array_name" == "proxyssl" ]]; then
         [[ "$image_array_value" == "false" ]] && custom_docker_domain_scheme="http"
     elif [[ "$image_array_name" == "dns" ]]; then
-        custom_docker_domain_dns="$image_array_value"
+        if [[ "$image_array_value" =~ ^[a-zA-Z0-9._-]{1,32}$ ]]; then
+            custom_docker_domain_dns="$image_array_value"
+        else
+            echo "Ignoring invalid dns setting: $image_array_value"
+        fi
     elif [[ "$image_array_name" == "peer" ]]; then
         parse_port "peer" "$image_array_value" internal_peer_port
     elif [[ "$image_array_name" == "user" ]]; then
@@ -618,13 +628,20 @@ for ((i = 0; i < ${#image_array[@]}; i += 2)); do
         printf -v "$env_key_name_set" '%s' "$raw_env_key"
         env_value_name_set="internal_env${internal_env_count}_value"
         processed_env_value=$(decode_tag_value "$raw_env_val")
+        if [[ "$processed_env_value" == *$'\n'* || "$processed_env_value" == *$'\r'* || "$processed_env_value" == *'$('* || "$processed_env_value" == *'${'* || "$processed_env_value" == *'`'* ]]; then
+            env_setting_error "Environment variable '$raw_env_key' contains disallowed control or shell expansion sequence."
+        fi
         printf -v "$env_value_name_set" '%s' "$processed_env_value"
         echo "found environment entry, number $internal_env_count, key>${!env_key_name_set}"
     elif [[ "$image_array_name" =~ ^dev[0-9]*$ ]]; then
-        internal_dev_count=$((internal_dev_count + 1))
         processed_dev_value=$(decode_tag_value "$image_array_value")
-        internal_dev_values+=("$processed_dev_value")
-        echo "found device entry, number $internal_dev_count, value>${processed_dev_value}"
+        if [[ "$processed_dev_value" =~ ^[a-zA-Z0-9._/-]{1,64}$ && "$processed_dev_value" != *..* ]]; then
+            internal_dev_count=$((internal_dev_count + 1))
+            internal_dev_values+=("$processed_dev_value")
+            echo "found device entry, number $internal_dev_count, value>${processed_dev_value}"
+        else
+            echo "Ignoring invalid device path: $processed_dev_value"
+        fi
     elif [[ "$image_array_name" =~ ^sec[0-9]*$ ]]; then
         processed_sec_value=$(decode_tag_value "$image_array_value")
         if [[ "$processed_sec_value" =~ $SEC_NAME_REGEX ]]; then
@@ -885,13 +902,11 @@ if [[ "$internal_security" = "low" ]]; then
     fi
 fi
 
-# Setup env variables for the user.
+# Setup env variables for the user (container env.vars is passed via Docker --env-file, never sourced in host .bashrc).
 echo "
 export XDG_RUNTIME_DIR=$user_runtime_dir
 export PATH=$docker_bin:\$PATH
-export DOCKER_HOST=$dockerd_socket
-[ -f \"/contract/env.vars\" ] && source /contract/env.vars
-[ -f \"$user_dir/$contract_dir/env.vars\" ] && source $user_dir/$contract_dir/env.vars" >>"$user_dir"/.bashrc
+export DOCKER_HOST=$dockerd_socket" >>"$user_dir"/.bashrc
 cat > "$sashi_meta_dir/docker.env" <<EOF
 export XDG_RUNTIME_DIR=$user_runtime_dir
 export PATH=$docker_bin:\$PATH

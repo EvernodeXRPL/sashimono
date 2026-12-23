@@ -247,6 +247,9 @@ namespace hp
      */
     int strip_image_settings(std::string_view image, std::string &docker_image)
     {
+        if (!util::is_safe_image_input(image))
+            return -1;
+
         // The tag starts after the last ':', but only if that ':' comes after the last '/'.
         // A ':' before the last '/' is a registry port, for example "host:5000/image".
         const size_t last_slash = image.rfind('/');

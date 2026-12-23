@@ -74,6 +74,12 @@ namespace conf
             cfg.docker.image_prefix = "evernode/sashimono:";
             cfg.docker.registry_port = docker_registry_port;
 
+            cfg.timeouts.docker_pull_secs = DEFAULT_DOCKER_PULL_TIMEOUT_SECS;
+            cfg.timeouts.docker_create_secs = DEFAULT_DOCKER_CREATE_TIMEOUT_SECS;
+            cfg.timeouts.acquire_lease_secs = DEFAULT_ACQUIRE_LEASE_TIMEOUT_SECS;
+            cfg.timeouts.acquire_wait_secs = DEFAULT_ACQUIRE_WAIT_TIMEOUT_SECS;
+            ctx.timeouts_section_complete = true;
+
             cfg.log.max_file_count = 50;
             cfg.log.max_mbytes_per_file = 10;
             cfg.log.log_level = "inf";
@@ -116,7 +122,6 @@ namespace conf
 
         ctx.hpfs_exe_path = ctx.exe_dir + "/hpfs";
         ctx.user_install_sh = ctx.exe_dir + "/user-install.sh";
-        ctx.dns_evernode_sh = ctx.exe_dir + "/dns_evernode.sh";
         ctx.user_uninstall_sh = ctx.exe_dir + "/user-uninstall.sh";
 
         ctx.socket_path = ctx.data_dir + "/sa.sock";
@@ -278,6 +283,8 @@ namespace conf
         // docker
         {
             jpath = "docker";
+            cfg.docker.allow_net_admin = false;
+            ctx.docker_allow_net_admin_present = false;
 
             try
             {
@@ -285,11 +292,59 @@ namespace conf
 
                 if (docker.contains("registry_port"))
                     cfg.docker.registry_port = docker["registry_port"].as<uint16_t>();
+                if (docker.contains("allow_net_admin"))
+                {
+                    cfg.docker.allow_net_admin = docker["allow_net_admin"].as<bool>();
+                    ctx.docker_allow_net_admin_present = true;
+                }
             }
             catch (const std::exception &e)
             {
                 print_missing_field_error(jpath, e);
                 return -1;
+            }
+        }
+
+        // timeouts (optional for backwards compatibility with older sa.cfg; defaults to 8m / 4m)
+        {
+            jpath = "timeouts";
+            cfg.timeouts = timeout_config{};
+            ctx.timeouts_section_complete = false;
+
+            if (d.contains("timeouts"))
+            {
+                try
+                {
+                    const jsoncons::ojson &timeouts = d["timeouts"];
+                    bool has_pull = false, has_create = false, has_acquire = false, has_wait = false;
+
+                    if (timeouts.contains("docker_pull_secs"))
+                    {
+                        cfg.timeouts.docker_pull_secs = timeouts["docker_pull_secs"].as<uint32_t>();
+                        has_pull = true;
+                    }
+                    if (timeouts.contains("docker_create_secs"))
+                    {
+                        cfg.timeouts.docker_create_secs = timeouts["docker_create_secs"].as<uint32_t>();
+                        has_create = true;
+                    }
+                    if (timeouts.contains("acquire_lease_secs"))
+                    {
+                        cfg.timeouts.acquire_lease_secs = timeouts["acquire_lease_secs"].as<uint32_t>();
+                        has_acquire = true;
+                    }
+                    if (timeouts.contains("acquire_wait_secs"))
+                    {
+                        cfg.timeouts.acquire_wait_secs = timeouts["acquire_wait_secs"].as<uint32_t>();
+                        has_wait = true;
+                    }
+                    ctx.timeouts_section_complete = (has_pull && has_create && has_acquire && has_wait);
+                }
+                catch (const std::exception &e)
+                {
+                    print_missing_field_error(jpath, e);
+                    return -1;
+                }
             }
         }
 
@@ -364,7 +419,18 @@ namespace conf
         {
             jsoncons::ojson docker_config;
             docker_config.insert_or_assign("registry_port", cfg.docker.registry_port);
+            docker_config.insert_or_assign("allow_net_admin", cfg.docker.allow_net_admin);
             d.insert_or_assign("docker", docker_config);
+        }
+
+        // Timeout configs.
+        {
+            jsoncons::ojson timeout_cfg;
+            timeout_cfg.insert_or_assign("docker_pull_secs", cfg.timeouts.docker_pull_secs);
+            timeout_cfg.insert_or_assign("docker_create_secs", cfg.timeouts.docker_create_secs);
+            timeout_cfg.insert_or_assign("acquire_lease_secs", cfg.timeouts.acquire_lease_secs);
+            timeout_cfg.insert_or_assign("acquire_wait_secs", cfg.timeouts.acquire_wait_secs);
+            d.insert_or_assign("timeouts", timeout_cfg);
         }
 
         // Log configs.
@@ -476,6 +542,37 @@ namespace conf
         {
             std::cerr << "Invalid loglevel configured. Valid values: dbg|inf|wrn|err\n";
             return -1;
+        }
+
+        const std::pair<const char *, uint32_t> timeout_checks[] = {
+            {"timeouts.docker_pull_secs", cfg.timeouts.docker_pull_secs},
+            {"timeouts.docker_create_secs", cfg.timeouts.docker_create_secs},
+            {"timeouts.acquire_wait_secs", cfg.timeouts.acquire_wait_secs}};
+        for (const auto &[name, val] : timeout_checks)
+        {
+            if (val < MIN_TIMEOUT_SECS || val > MAX_TIMEOUT_SECS)
+            {
+                std::cerr << "Invalid value for " << name << " (" << val << "). Must be between "
+                          << MIN_TIMEOUT_SECS << " and " << MAX_TIMEOUT_SECS << " seconds.\n";
+                return -1;
+            }
+        }
+        // acquire_lease_secs == 0 means auto (use individual step timeouts); otherwise enforce [MIN, MAX].
+        if (cfg.timeouts.acquire_lease_secs != 0 &&
+            (cfg.timeouts.acquire_lease_secs < MIN_TIMEOUT_SECS || cfg.timeouts.acquire_lease_secs > MAX_TIMEOUT_SECS))
+        {
+            std::cerr << "Invalid value for timeouts.acquire_lease_secs (" << cfg.timeouts.acquire_lease_secs
+                      << "). Must be 0 (auto/step-driven) or between "
+                      << MIN_TIMEOUT_SECS << " and " << MAX_TIMEOUT_SECS << " seconds.\n";
+            return -1;
+        }
+        if (cfg.timeouts.acquire_lease_secs > 0 &&
+            cfg.timeouts.acquire_lease_secs < (cfg.timeouts.docker_pull_secs + cfg.timeouts.docker_create_secs))
+        {
+            std::cerr << "Warning: timeouts.acquire_lease_secs (" << cfg.timeouts.acquire_lease_secs
+                      << "s) is less than docker_pull_secs + docker_create_secs ("
+                      << (cfg.timeouts.docker_pull_secs + cfg.timeouts.docker_create_secs)
+                      << "s); slow creations may be aborted after succeeding. Set 0 for step-driven mode.\n";
         }
 
         return 0;

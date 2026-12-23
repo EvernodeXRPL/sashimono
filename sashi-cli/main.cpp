@@ -88,6 +88,7 @@ int parse_cmd(int argc, char **argv)
     CLI::App *stop = app.add_subcommand("stop", "Stops an instance.");
     CLI::App *destroy = app.add_subcommand("destroy", "Destroys an instance.");
     CLI::App *attach = app.add_subcommand("attach", "Attachs to the bash of a instance.");
+    CLI::App *logs = app.add_subcommand("logs", "Displays and follows logs of an instance.");
 
     // Initialize options.
     std::string json_message;
@@ -102,11 +103,22 @@ int parse_cmd(int argc, char **argv)
     create->add_option("-f,--outbound-net-interface", outbound_net_interface, "Outbound IPV6 Network Interface (Façade)");
 
     std::string container_name;
+    std::string user_name;
     create->add_option("-n,--name", container_name, "Instance name");
     start->add_option("-n,--name", container_name, "Instance name");
+    start->add_option("-u,--user", user_name, "Instance Linux user (e.g. sashi1796499720078453675)");
     stop->add_option("-n,--name", container_name, "Instance name");
+    stop->add_option("-u,--user", user_name, "Instance Linux user (e.g. sashi1796499720078453675)");
     destroy->add_option("-n,--name", container_name, "Instance name");
+    destroy->add_option("-u,--user", user_name, "Instance Linux user (e.g. sashi1796499720078453675)");
     attach->add_option("-n,--name", container_name, "Instance name");
+    attach->add_option("-u,--user", user_name, "Instance Linux user (e.g. sashi1796499720078453675)");
+    logs->add_option("-n,--name", container_name, "Instance name");
+    logs->add_option("-u,--user", user_name, "Instance Linux user (e.g. sashi1796499720078453675)");
+    bool logs_no_follow = false;
+    uint32_t logs_tail = 100;
+    logs->add_flag("--no-follow", logs_no_follow, "Print logs and exit without following");
+    logs->add_option("--tail", logs_tail, "Number of lines to show from the end of logs (0 = all, default: 100)");
 
     CLI11_PARSE(app, argc, argv);
 
@@ -195,25 +207,51 @@ int parse_cmd(int argc, char **argv)
         return execute_cli([&]()
                            { return cli::create(container_name, owner, contract_id, image, outbound_ipv6, outbound_net_interface); });
     }
-    else if (start->parsed() && !container_name.empty())
+    else if (start->parsed() && (!container_name.empty() || !user_name.empty()))
     {
         return execute_cli([&]()
-                           { return cli::execute_basic("start", container_name); });
+                           {
+                               if (container_name.empty() && cli::resolve_container_name_by_user(user_name, container_name) == -1)
+                               {
+                                   std::cerr << "Instance not found for user '" << user_name << "'." << std::endl;
+                                   return -1;
+                               }
+                               return cli::execute_basic("start", container_name);
+                           });
     }
-    else if (stop->parsed() && !container_name.empty())
+    else if (stop->parsed() && (!container_name.empty() || !user_name.empty()))
     {
         return execute_cli([&]()
-                           { return cli::execute_basic("stop", container_name); });
+                           {
+                               if (container_name.empty() && cli::resolve_container_name_by_user(user_name, container_name) == -1)
+                               {
+                                   std::cerr << "Instance not found for user '" << user_name << "'." << std::endl;
+                                   return -1;
+                               }
+                               return cli::execute_basic("stop", container_name);
+                           });
     }
-    else if (destroy->parsed() && !container_name.empty())
+    else if (destroy->parsed() && (!container_name.empty() || !user_name.empty()))
     {
         return execute_cli([&]()
-                           { return cli::execute_basic("destroy", container_name); });
+                           {
+                               if (container_name.empty() && cli::resolve_container_name_by_user(user_name, container_name) == -1)
+                               {
+                                   std::cerr << "Instance not found for user '" << user_name << "'." << std::endl;
+                                   return -1;
+                               }
+                               return cli::execute_basic("destroy", container_name);
+                           });
     }
-    else if (attach->parsed() && !container_name.empty())
+    else if (attach->parsed() && (!container_name.empty() || !user_name.empty()))
     {
         return execute_cli([&]()
-                           { return cli::docker_exec("attach", container_name); });
+                           { return cli::docker_exec("attach", container_name, true, 100, user_name); });
+    }
+    else if (logs->parsed() && (!container_name.empty() || !user_name.empty()))
+    {
+        return execute_cli([&]()
+                           { return cli::docker_exec("logs", container_name, !logs_no_follow, logs_tail, user_name); });
     }
 
     std::cout << app.help();

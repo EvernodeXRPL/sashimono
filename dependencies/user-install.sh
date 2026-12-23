@@ -63,7 +63,7 @@ EVERNODE_HOSTNAME="$(jq -r ".hp.host_address | select( . != null )" "$SA_CONFIG"
 DOCKER_AUTH_URL="https://auth.docker.io/token?service=registry.docker.io&scope=repository:"
 DOCKER_REGISTRY_URL="https://registry-1.docker.io/v2/"
 ACME_SH_URL="https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh"
-ACME_DNS_PLUGIN_URL="https://raw.githubusercontent.com/gadget78/sashimono/main/dependencies/dns_evernode.sh"
+ACME_DNS_PLUGIN_URL="https://raw.githubusercontent.com/EvernodeXRPL/sashimono/main/dependencies/dns_evernode.sh"
 
 # Check if users already exists.
 [ "$(id -u "$user" 2>/dev/null || echo -1)" -ge 0 ] && echo "HAS_USER,INST_ERR" && exit 1
